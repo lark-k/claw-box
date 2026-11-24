@@ -5,13 +5,26 @@
 .device h3 { font-size: 16px; font-weight: 500; line-height: 24px; margin: 0 0 4px; }
 .status, .description, .pending, .hint { font-size: 13px; line-height: 20px; }
 .status, .pending, .hint { color: var(--dsw-alias-label-secondary); }
-.description, .pending { margin: 0; }
+.form p, .pending { margin: 0; }
 .pending { padding: 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); }
 .form { display: flex; flex-direction: column; gap: 8px; }
 .form label { font-size: 13px; line-height: 20px; margin-top: 4px; }
 .form input { min-height: 36px; }
 .feedback { min-height: 40px; font-size: 13px; line-height: 20px; }
 .connectionError { color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; }
-.actions { display: flex; justify-content: flex-end; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; }
 .dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; }
+.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; list-style: none; padding: 0; margin: 0; }
+.steps li { display: flex; align-items: center; gap: 6px; padding-block: 8px; border-bottom: 2px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.steps li[aria-current="step"] { border-bottom-color: currentColor; color: var(--dsw-alias-label-primary); font-weight: 600; }
+.steps .completedStep { border-bottom-color: #438a63; }
+.completedStep span[aria-hidden] { color: #438a63; font-weight: 700; }
+.visuallyHidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.methodChoices { display: grid; justify-items: start; gap: 8px; }
+.connectedState, .activity { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.connectedState { justify-content: space-between; }
+.form .checkbox { min-height: auto; }
+.spinner { width: 12px; height: 12px; border: 2px solid var(--dsw-alias-border-l2); border-top-color: currentColor; border-radius: 50%; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 @media (max-width: 600px) { .section { padding: 16px; } }

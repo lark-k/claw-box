@@ -1,7 +1,7 @@
 /** Quantum's pending device connection surface replaces the official account UI. */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button, Input, Menu, Modal, IconEllipsisOutlineMedium, IconLinkOutlineRegular, IconSettingsOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { Button, Input, Menu, Modal, Toast, IconEllipsisOutlineMedium, IconLinkOutlineRegular, IconSettingsOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { BoxSettings } from '../box-settings.ts'
 import { validBoxHost } from '../box-settings.ts'
@@ -14,38 +14,17 @@ export interface BoxInjected {
   hooks: { box: ConfigForm<BoxSettings> }
   save: (host: string, port: number, revision: number) => Promise<boolean>
   call?: (request: Record<string, unknown>) => Promise<unknown>
+  announceConnected?: () => void
 }
 type EditorProps = InjectFace<BoxInjected> & PropsLocale<'settings.box'>
 
-/** One editor is shared by the sidebar dialog and the settings page. */
-export function BoxEditor({ useBox, save, call, t }: EditorProps) {
+function PendingBoxSettings({ useBox, save, t }: EditorProps) {
   const snapshot = useBox(value => value)
   const [draft, setDraft] = useState<{ host: string; port: string }>()
   const host = draft?.host ?? snapshot.value?.boxHost ?? ''
   const port = draft?.port ?? String(snapshot.value?.boxSshPort ?? 22)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<BoxKey>()
-  const [connectionError, setConnectionError] = useState('')
-  const [connected, setConnected] = useState(false)
-  const [connectionMode, setConnectionMode] = useState('')
-  const [mode, setMode] = useState<'wired' | 'wireless'>('wired')
-  const [password, setPassword] = useState('')
-  const [ssid, setSsid] = useState('')
-  const [wifiPassword, setWifiPassword] = useState('')
-  const [devices, setDevices] = useState<{ address: string; name: string }[]>([])
-  const [device, setDevice] = useState('')
-  useEffect(() => {
-    let active = true
-    const refresh = () => { if (call !== undefined) void call({ op: 'status' }).then(value => {
-      if (active && typeof value === 'object' && value !== null && 'connected' in value) {
-        setConnected(value.connected === true)
-        setConnectionMode('connectionMode' in value && typeof value.connectionMode === 'string' ? value.connectionMode : '')
-      }
-    }).catch(() => {}) }
-    refresh()
-    const timer = setInterval(refresh, 5000)
-    return () => { active = false; clearInterval(timer) }
-  }, [call])
   const fieldId = useId()
   const update = (value: { host: string; port: string }) => { setDraft(value); setMessage(undefined) }
   const submit = async () => {
@@ -62,38 +41,13 @@ export function BoxEditor({ useBox, save, call, t }: EditorProps) {
     } catch { setMessage('failed') } finally { setBusy(false) }
   }
   const error = message !== undefined && message !== 'saved'
-  const perform = async (request: Record<string, unknown>) => {
-    if (call === undefined) { setMessage('desktopOnly'); return }
-    setBusy(true); setMessage(undefined); setConnectionError('')
-    try {
-      const value = await call(request)
-      if (request.op === 'discover') {
-        const found = Array.isArray(value) ? value as { address: string; name: string }[] : []
-        setDevices(found); setDevice(found[0]?.address ?? '')
-        if (found.length === 0) setMessage('noBoxes')
-      } else if (typeof value === 'object' && value !== null && 'connected' in value) {
-        setConnected(value.connected === true)
-        setConnectionMode('connectionMode' in value && typeof value.connectionMode === 'string' ? value.connectionMode : '')
-      }
-    } catch (error) {
-      setConnectionError(error instanceof Error ? error.message.replace(/^Error invoking remote method 'quantum-box:call': Error: /u, '') : t('connectionFailed'))
-    } finally { setBusy(false); if (request.op !== 'discover') { setPassword(''); setWifiPassword('') } }
-  }
-  const chooseWireless = async () => {
-    setMode('wireless'); setConnectionError(''); setSsid('')
-    try {
-      const result = await call?.({ op: 'current-wifi' })
-      if (typeof result === 'object' && result !== null && 'name' in result && typeof result.name === 'string') setSsid(result.name)
-    } catch (error) { setConnectionError(error instanceof Error ? error.message : t('connectionFailed')) }
-  }
   return <div className={css.editor}>
     <div className={css.device}>
       <span className={css.deviceIcon}><IconLinkOutlineRegular size={22} /></span>
-      <div><h3>{t('heading')}</h3><span className={css.status}>{t(connected ? connectionMode === 'wifi' ? 'connectedNetwork' : 'connected' : 'status')}</span></div>
+      <div><h3>{t('heading')}</h3><span className={css.status}>{t('status')}</span></div>
     </div>
-    <p className={css.description}>{t('description')}</p>
-    {call === undefined && <p className={css.pending}>{t('pending')}</p>}
-    {call === undefined && <form noValidate onSubmit={event => { event.preventDefault(); void submit() }} className={css.form}>
+    <p className={css.pending}>{t('pending')}</p>
+    <form noValidate onSubmit={event => { event.preventDefault(); void submit() }} className={css.form}>
       <label htmlFor={`${fieldId}-host`}>{t('host')}</label>
       <Input id={`${fieldId}-host`} value={host} disabled={busy} placeholder={t('hostPlaceholder')} autoComplete="off"
         aria-describedby={`${fieldId}-hint`} aria-invalid={message === 'invalidHost'}
@@ -108,45 +62,240 @@ export function BoxEditor({ useBox, save, call, t }: EditorProps) {
       <div className={css.actions}><Button type="submit" variant="primary" disabled={busy || snapshot.status !== 'ready' || !snapshot.writable}>
         {t(busy ? 'saving' : 'save')}
       </Button></div>
-    </form>}
-    {call !== undefined && <div className={css.form}>
-      {connectionError && <div className={css.connectionError} role="alert">{connectionError}</div>}
-      <div className={css.actions}>
-        <Button type="button" onClick={() => setMode('wired')}>{t('wired')}</Button>
-        <Button type="button" onClick={() => { void chooseWireless() }}>{t('wireless')}</Button>
-      </div>
-      {mode === 'wired' ? <>
-        <p className={css.hint}>{t('wiredGuide')}</p>
-        <label htmlFor={`${fieldId}-password`}>{t('adminPassword')}</label>
-        <Input id={`${fieldId}-password`} type="password" value={password} autoComplete="off" onChange={event => setPassword(event.target.value)} />
-      </> : <>
-        <Button type="button" disabled={busy} onClick={() => { void perform({ op: 'discover' }) }}>{t(busy ? 'scanning' : 'discover')}</Button>
-        <label htmlFor={`${fieldId}-device`}>{t('selectBox')}</label>
-        <select id={`${fieldId}-device`} value={device} onChange={event => setDevice(event.target.value)}>
-          <option value="">{t('selectBox')}</option>{devices.map(item => <option key={item.address} value={item.address}>{item.name}</option>)}
-        </select>
-        <label htmlFor={`${fieldId}-ssid`}>{t('wifiSsid')}</label>
-        <Input id={`${fieldId}-ssid`} value={ssid} readOnly />
-        <label htmlFor={`${fieldId}-wifi`}>{t('wifiPassword')}</label>
-        <Input id={`${fieldId}-wifi`} type="password" value={wifiPassword} autoComplete="off" onChange={event => setWifiPassword(event.target.value)} />
-        <span className={css.hint}>{t('wifiHint')}</span>
-      </>}
-      <div className={css.actions}>
-        <Button type="button" variant="primary" disabled={busy || (mode === 'wired' ? !password : !device || !ssid)}
-          onClick={() => { void perform(mode === 'wired'
-            ? { op: 'pair-wired', host: '192.168.137.2', port: 22, password }
-            : { op: 'pair-wireless', address: device, port: 22, wifi: { password: wifiPassword } }) }}>
-          {t(busy ? 'connecting' : 'connect')}
-        </Button>
-        {connected && <Button type="button" disabled={busy} onClick={() => { void perform({ op: 'disconnect' }) }}>{t('disconnect')}</Button>}
-      </div>
-    </div>}
+    </form>
   </div>
 }
 
-/** Settings retains the normal navigation and close behavior of its host. */
-export function QuantumBoxSection(props: EditorProps & PropsRuntime<'settings.section'>) {
-  return <section className={css.section} aria-label={props.t('title')}><BoxEditor {...props} /></section>
+type NativeCall = NonNullable<BoxInjected['call']>
+type BoxStatus = { connected: boolean; modelReady?: boolean }
+type SetupStep = 'method' | 'connect' | 'models'
+type ConnectionMode = 'wired' | 'wireless'
+type Device = { address: string; name: string }
+const steps: { id: SetupStep; label: BoxKey }[] = [
+  { id: 'method', label: 'chooseMethod' },
+  { id: 'connect', label: 'connect' },
+  { id: 'models', label: 'prepareModel' },
+]
+
+function getStatus(value: unknown): BoxStatus | undefined {
+  if (typeof value === 'object' && value !== null && 'connected' in value && typeof value.connected === 'boolean')
+    return value as BoxStatus
+}
+
+function StepIndicator({ step, t }: { step: SetupStep; t: EditorProps['t'] }) {
+  const current = steps.findIndex(item => item.id === step)
+  return <ol className={css.steps}>
+    {steps.map(({ id, label }, index) => <li key={id} aria-current={id === step ? 'step' : undefined}
+      className={index < current ? css.completedStep : undefined}>
+      <span aria-hidden="true">{index < current ? '✓' : index + 1}</span>
+      {t(label)}{index < current && <span className={css.visuallyHidden}>{t('stepComplete')}</span>}
+    </li>)}
+  </ol>
+}
+
+function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: EditorProps['t']; onConnected: () => void }) {
+  const [step, setStep] = useState<SetupStep>('method')
+  const [mode, setMode] = useState<ConnectionMode>()
+  const [status, setStatus] = useState<BoxStatus>()
+  const [activity, setActivity] = useState<BoxKey>()
+  const [error, setError] = useState('')
+  const [password, setPassword] = useState('')
+  const [wifiPassword, setWifiPassword] = useState('')
+  const [ssid, setSsid] = useState('')
+  const [devices, setDevices] = useState<Device[]>([])
+  const [device, setDevice] = useState('')
+  const [wifiOpen, setWifiOpen] = useState(false)
+  const fieldId = useId()
+  const lifetime = useRef<AbortController>()
+  const running = useRef(false)
+  const revision = useRef(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    lifetime.current = controller
+    const refresh = () => {
+      if (running.current) return
+      const readRevision = revision.current
+      void call({ op: 'status' }).then(value => {
+        if (!controller.signal.aborted && !running.current && readRevision === revision.current) setStatus(getStatus(value))
+      }).catch(() => {})
+    }
+    refresh()
+    const timer = setInterval(refresh, 5000)
+    return () => { controller.abort(); clearInterval(timer) }
+  }, [call])
+
+  const run = async (label: BoxKey, fallback: BoxKey, action: (signal: AbortSignal) => Promise<void>) => {
+    const signal = lifetime.current?.signal
+    if (signal === undefined || signal.aborted || running.current) return
+    running.current = true
+    revision.current++
+    setActivity(label)
+    setError('')
+    try {
+      await action(signal)
+    } catch (cause) {
+      if (!signal.aborted) {
+        showError(cause, fallback)
+      }
+    } finally {
+      running.current = false
+      if (!signal.aborted) setActivity(undefined)
+    }
+  }
+
+  const showError = (cause: unknown, fallback: BoxKey) => {
+    const message = cause instanceof Error
+      ? cause.message.replace(/^Error invoking remote method 'quantum-box:call': Error: /u, '')
+      : ''
+    setError(/\p{Script=Han}/u.test(message) ? message : t(fallback))
+  }
+
+  const scanWireless = () => run('scanning', 'scanFailed', async signal => {
+    setDevices([])
+    setDevice('')
+    setSsid('')
+    const [nearby, wifi] = await Promise.allSettled([call({ op: 'discover' }), call({ op: 'current-wifi' })])
+    if (signal.aborted) return
+    if (nearby.status === 'rejected') throw nearby.reason
+    const found = Array.isArray(nearby.value) ? nearby.value as Device[] : []
+    setDevices(found)
+    if (wifi.status === 'rejected') throw wifi.reason
+    if (typeof wifi.value === 'object' && wifi.value !== null && 'name' in wifi.value && typeof wifi.value.name === 'string')
+      setSsid(wifi.value.name)
+    if (found.length === 0) setError(t('noBoxes'))
+  })
+
+  const choose = (next: ConnectionMode) => {
+    setMode(next)
+    setStep('connect')
+    setError('')
+    setWifiOpen(false)
+    if (next === 'wireless') void scanWireless()
+  }
+
+  const prepare = async (signal: AbortSignal) => {
+    setStep('models')
+    setActivity('preparingModel')
+    try {
+      const result = getStatus(await call({ op: 'prepare-models' }))
+      if (signal.aborted) return
+      if (result?.connected === false) {
+        setStatus(result)
+        setStep(mode === undefined ? 'method' : 'connect')
+        setError(t('connectionLost'))
+        return
+      }
+      if (result?.modelReady !== true) throw new Error(t('prepareModelFailed'))
+      setStatus(result)
+      onConnected()
+    } catch (cause) {
+      if (!signal.aborted) showError(cause, 'prepareModelFailed')
+    }
+  }
+
+  const pair = () => run('connecting', 'connectionFailed', async signal => {
+    const request = mode === 'wired'
+      ? { op: 'pair-wired', host: '192.168.137.2', port: 22, password }
+      : { op: 'pair-wireless', address: device, port: 22, wifi: { password: wifiOpen ? '' : wifiPassword } }
+    let result: BoxStatus | undefined
+    try {
+      result = getStatus(await call(request))
+    } finally {
+      if (!signal.aborted) { setPassword(''); setWifiPassword('') }
+    }
+    if (signal.aborted) return
+    if (result?.connected !== true) throw new Error(t('connectionFailed'))
+    setStatus(result)
+    await prepare(signal)
+  })
+
+  const busy = activity !== undefined
+  const connected = status?.connected === true
+  const currentModelReady = connected && status.modelReady === true
+  const canConnect = !busy && (mode === 'wired' ? !!password : !!device && !!ssid && (wifiOpen || !!wifiPassword))
+  return <div className={css.editor}>
+    <StepIndicator step={step} t={t} />
+    {step === 'method' && <>
+      {connected && <div className={css.connectedState}>
+        <span role="status">{t(currentModelReady ? 'connected' : 'modelPending')}</span>
+        <Button type="button" disabled={busy} onClick={() => {
+          void run('disconnecting', 'disconnectFailed', async signal => {
+            const result = await call({ op: 'disconnect' })
+            if (!signal.aborted) setStatus(getStatus(result))
+          })
+        }}>{t('disconnect')}</Button>
+      </div>}
+      {connected && !currentModelReady && <Button type="button" disabled={busy}
+        onClick={() => { void run('preparingModel', 'prepareModelFailed', prepare) }}>{t('resumeModel')}</Button>}
+      <div className={css.methodChoices}>
+        <Button type="button" disabled={busy} onClick={() => choose('wired')}>{t('wired')}</Button>
+        <span className={css.hint}>{t('wiredDescription')}</span>
+        <Button type="button" disabled={busy} onClick={() => choose('wireless')}>{t('wireless')}</Button>
+        <span className={css.hint}>{t('wirelessDescription')}</span>
+      </div>
+    </>}
+    {step === 'connect' && <form className={css.form} onSubmit={event => { event.preventDefault(); if (canConnect) void pair() }}>
+      {mode === 'wired' ? <>
+        <p className={css.hint}>{t('wiredGuide')}</p>
+        <details className={css.hint}><summary>{t('connectionHelp')}</summary><p>{t('wiredManualIp')}</p></details>
+        <label htmlFor={`${fieldId}-password`}>{t('adminPassword')}</label>
+        <Input id={`${fieldId}-password`} type="password" value={password} disabled={busy} autoComplete="off"
+          onChange={event => setPassword(event.target.value)} />
+      </> : <>
+        <label htmlFor={`${fieldId}-device`}>{t('selectBox')}</label>
+        <select id={`${fieldId}-device`} value={device} disabled={busy || devices.length === 0} onChange={event => setDevice(event.target.value)}>
+          <option value="">{t('selectBox')}</option>
+          {devices.map(item => <option key={item.address} value={item.address}>{item.name}</option>)}
+        </select>
+        <Button type="button" disabled={busy} onClick={() => { void scanWireless() }}>{t('scanAgain')}</Button>
+        <label htmlFor={`${fieldId}-ssid`}>{t('wifiSsid')}</label>
+        <Input id={`${fieldId}-ssid`} value={ssid} readOnly />
+        <label><input className={css.checkbox} type="checkbox" checked={wifiOpen} disabled={busy}
+          onChange={event => { setWifiOpen(event.target.checked); setWifiPassword('') }} /> {t('openWifi')}</label>
+        {!wifiOpen && <>
+          <label htmlFor={`${fieldId}-wifi`}>{t('wifiPassword')}</label>
+          <Input id={`${fieldId}-wifi`} type="password" value={wifiPassword} disabled={busy} autoComplete="off"
+            onChange={event => setWifiPassword(event.target.value)} />
+        </>}
+      </>}
+      <div className={css.actions}>
+        <Button type="button" disabled={busy} onClick={() => {
+          setStep('method'); setError(''); setPassword(''); setWifiPassword('')
+        }}>{t('back')}</Button>
+        <Button type="submit" variant="primary" disabled={!canConnect}>
+          {t(error && activity === undefined && (mode === 'wired' || device && ssid) ? 'retry' : 'connect')}
+        </Button>
+      </div>
+    </form>}
+    {step === 'models' && !busy && error && <div className={css.actions}>
+      <Button type="button" variant="primary" onClick={() => { void run('preparingModel', 'prepareModelFailed', prepare) }}>{t('retry')}</Button>
+    </div>}
+    {activity && <div className={css.activity} role="status"><span aria-hidden="true" className={css.spinner} />{t(activity)}</div>}
+    {error && <div className={css.connectionError} role="alert">{error}</div>}
+  </div>
+}
+
+export function BoxEditor({ onConnected, ...props }: EditorProps & { onConnected?: () => void }) {
+  if (props.call === undefined) return <PendingBoxSettings {...props} />
+  return <DesktopBoxSetup call={props.call} t={props.t} onConnected={() => {
+    props.announceConnected?.()
+    onConnected?.()
+  }} />
+}
+
+export function QuantumBoxSection({ close, ...props }: EditorProps & PropsRuntime<'settings.section'>) {
+  return <section className={css.section} aria-label={props.t('title')}><BoxEditor {...props} onConnected={close} /></section>
+}
+
+type BoxToastProps = PropsRuntime<'shell.overlay'> & PropsLocale<'settings.box'> & InjectFace<{
+  hooks: { notice: HostObservable<number> }
+  dismiss: (shown: number) => void
+}>
+
+export function QuantumBoxToast({ useNotice, dismiss, t }: BoxToastProps) {
+  const shown = useNotice(value => value)
+  return shown === 0 ? null : <Toast key={shown} text={t('connectedNotice')} tone="success" onDone={() => dismiss(shown)} />
 }
 
 /** The More menu never calls account APIs or opens a platform login URL. */
@@ -173,7 +322,7 @@ export function QuantumBoxMenu({ wide, openSettings, settingsShortcut, ...props 
         else setDialog(true)
       }} />
     <Modal open={dialog} title={t('title')} closeLabel={t('close')} onClose={() => setDialog(false)} className={css.dialog as string}>
-      <BoxEditor {...props} />
+      {dialog && <BoxEditor {...props} onConnected={() => setDialog(false)} />}
     </Modal>
   </div>
 }
