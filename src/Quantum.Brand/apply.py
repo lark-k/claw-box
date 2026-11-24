@@ -1,17 +1,34 @@
 """Apply the reviewable Quantum product overlay to the pinned upstream checkout."""
 import base64
 import hashlib
+import io
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
-import io
-import json
 
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = ROOT / 'src/Quantum.Harness.Upstream'
 PIN = 'ce7073d51254c26cd63b22a60835b8f948deb447'
 NAME = 'Quantum Harness'
 APP_ID = 'com.quantum.harness.next'
+UPSTREAM_IDENTITY = 'You are an AI agent powered by DeepSeek Harness.'
+QUANTUM_IDENTITY = (
+    f'You are the AI assistant in {NAME}. When asked who you are, introduce yourself as the {NAME} assistant. '
+    'If asked which model you use, report the active model if known.'
+)
+CHAT_STATUS = {'深度求索中': '思考中', 'Deep diving': 'Thinking'}
+WELCOME_COPY = {
+    'en': 'Choose a model in Settings to start chatting.',
+    'zh': '在设置中选择模型，即可开始聊天。',
+    'ja': '設定でモデルを選択してチャットを始めましょう。',
+    'es': 'Elige un modelo en Ajustes para empezar a chatear.',
+    'fr': 'Choisissez un modèle dans les paramètres pour commencer à discuter.',
+    'de': 'Wähle in den Einstellungen ein Modell aus, um einen Chat zu starten.',
+    'ru': 'Выберите модель в настройках, чтобы начать чат.',
+    'pt': 'Escolha um modelo nas configurações para iniciar uma conversa.',
+}
 changed = []
 receipt_file = UPSTREAM / '.dsh-build/quantum-brand.json'
 previous = json.loads(receipt_file.read_text()).get('files', {}) if receipt_file.exists() else {}
@@ -49,16 +66,68 @@ def product_text(text):
     return text.replace('DeepSeek Harness', NAME).replace('DSH Local Build', NAME).replace('DSH 本地构建', NAME)
 
 
+def localized_product_text(text):
+    # Uppercase DSH is a product label here, including when adjacent to CJK text.
+    return re.sub(r'(?<![A-Za-z0-9_])DSH(?![A-Za-z0-9_])', NAME, product_text(text))
+
+
+def replace_exact(text, old, new):
+    if text.count(old) != 1:
+        raise RuntimeError(f'Expected one branding target: {old}')
+    return text.replace(old, new, 1)
+
+
+def chat_status(text):
+    for old, new in CHAT_STATUS.items():
+        text = text.replace(old, new)
+    return text
+
+
+def model_settings_copy(text):
+    for locale, message in WELCOME_COPY.items():
+        start = text.index(f'export const {locale}')
+        match = re.search(r"""(?m)^  (?:'welcomeBody'|welcomeBody): [^\n]+,$""", text[start:])
+        if match is None or '\nexport const ' in text[start:start + match.start()]:
+            raise RuntimeError(f'Missing models welcome copy for {locale}')
+        replacement = f'  welcomeBody: {json.dumps(message, ensure_ascii=False)},'
+        text = text[:start + match.start()] + replacement + text[start + match.end():]
+    return product_text(text)
+
+
+def web_surface_copy(text):
+    # Keep the legacy wording used to recognize paragraphs in saved sessions.
+    text = replace_exact(
+        text, 'through the DeepSeek Harness Web GUI whose URL', f'through the {NAME} Web GUI whose URL',
+    )
+    return replace_exact(
+        text, 'Current DeepSeek Harness Web GUI URL:', f'Current {NAME} Web GUI URL:',
+    )
+
+
 def apply():
-    """Brand presentation and native identity without modifying tools or permissions."""
+    """Apply Quantum product presentation and the Host's assistant identity."""
     head = subprocess.check_output(['git', '-C', str(UPSTREAM), 'rev-parse', 'HEAD'], text=True).strip()
     if head != PIN:
         raise RuntimeError('Unexpected upstream revision; review the branding overlay before updating.')
     tracked = subprocess.check_output(['git', '-C', str(UPSTREAM), 'ls-files', '-z']).decode().split('\0')
+    desktop_locale = 'apps/desktop/src/locale.ts'
+    desktop_welcome = 'apps/desktop/src/client/WelcomePage.tsx'
+    chat_locale = 'packages/client/ui-chat/src/client/locale.ts'
+    conversation_locale = 'packages/client/ui-conversation/src/client/locales.ts'
+    models_locale = 'packages/client/ui-settings-models/src/client/locales.ts'
+    product_locales = {
+        f'packages/client/ui-{package}/src/client/locales.ts'
+        for package in ('agent-preset', 'entry-customization', 'model-selection',
+                        'plugin-manager', 'plugin-market', 'sidebar-browser')
+    }
+    product_locales.add('packages/client/ui-agent-preset/src/client/guide-locales.ts')
+    composed_files = product_locales | {
+        'apps/desktop/src/main.ts', desktop_locale, desktop_welcome, chat_locale, conversation_locale, models_locale,
+    }
     for relative in tracked:
         runtime = (relative.startswith('packages/client/') and '/src/' in relative
                    or relative.startswith('apps/desktop/src/') or relative.startswith('apps/desktop/renderer/'))
-        composed = relative == 'apps/desktop/src/main.ts' or relative.startswith('packages/client/locale/src/locales/')
+        composed = relative in composed_files or relative.startswith('packages/client/locale/src/locales/')
         if runtime and not composed and relative.endswith(('.ts', '.tsx', '.html', '.css')) and '/tests/' not in relative:
             text = (UPSTREAM / relative).read_text(encoding='utf-8')
             # Adopt an already-applied pure text overlay if an earlier receipt omitted it.
@@ -71,6 +140,26 @@ def apply():
     for relative in tracked:
         if relative.startswith('packages/client/locale/src/locales/') and relative.endswith('.ts'):
             edit(relative, lambda text: re.sub(r"('brand\.localBuild': )'[^']*'", r"\1'Quantum Harness'", product_text(text)))
+
+    for relative in sorted(product_locales):
+        edit(relative, localized_product_text)
+    edit(chat_locale, lambda text: chat_status(localized_product_text(text)))
+    edit(models_locale, model_settings_copy)
+    edit(desktop_locale, lambda text: re.sub(
+        r'(?m)^  welcomeDescription: .*\n', '', re.sub(
+            r'(?m)^  welcomeKeyDescription: .*', lambda match: match.group().replace('Harness', NAME),
+            localized_product_text(text),
+        ),
+    ))
+    edit(desktop_welcome, lambda text: replace_exact(
+        product_text(text), '        <p id="welcome-description">{m.welcomeDescription}</p>\n', '',
+    ))
+    edit('packages/core/system-prompt/src/index.ts', lambda text: replace_exact(
+        text, f"text: '{UPSTREAM_IDENTITY}'", f'text: {json.dumps(QUANTUM_IDENTITY)}',
+    ).replace('fixed DeepSeek Harness identity', f'fixed {NAME} identity'))
+    edit('packages/context/harness-dev-context/src/index.ts', web_surface_copy)
+    edit('packages/bundle/web-app/src/index.ts', product_text)
+    edit('packages/bundle/web-app/src/startup.ts', product_text)
 
     main = 'apps/desktop/src/main.ts'
     def native_identity(text):
@@ -132,7 +221,9 @@ def apply():
     edit(hero, lambda text: text.replace('  FISH_LOGO_PATH,', '  FishLogo, FISH_LOGO_PATH,', 1)
          .replace('fallback: <HeroFish hovering={hovering} />,', "fallback: process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? <FishLogo size={38} /> : <HeroFish hovering={hovering} />,")
          .replace("<span className={css.previewBadge}>{t('hero.preview')}</span>", "{process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && <span className={css.previewBadge}>{t('hero.preview')}</span>}"))
-    edit('packages/client/ui-conversation/src/client/locales.ts', lambda text: re.sub(r"(?m)^(\s*'hero\.headline': ).*$", r"\1'Quantum Harness',", text))
+    edit(conversation_locale, lambda text: re.sub(
+        r"(?m)^(\s*'hero\.headline': ).*$", r"\1'Quantum Harness',", localized_product_text(text),
+    ))
     edit('packages/client/ui-conversation/src/client/skeleton/HeroShell.module.css', lambda text: text + '''
 /* Quantum home wordmark shares the sidebar type treatment. */
 .headline { gap: 12px; }
@@ -141,39 +232,59 @@ def apply():
     for relative in ('apps/desktop/resources/icon-windows.png', 'apps/desktop/resources/icon.png'):
         publish(relative, png, original(relative))
     publish('apps/desktop/resources/tray-windows.ico', ico, original('apps/desktop/resources/tray-windows.ico'))
+    from PIL import Image, ImageDraw, ImageFont
+    mark = Image.open(io.BytesIO(png)).convert('RGBA')
     for relative in ('apps/web/public/icon-192.png', 'apps/web/public/icon-512.png',
                      'apps/web/public/icon-maskable-512.png', 'apps/web/public/apple-touch-icon.png'):
-        publish(relative, png, original(relative))
+        baseline = original(relative)
+        width, height = Image.open(io.BytesIO(baseline)).size
+        scale = 55 if 'maskable' in relative else 100
+        icon = Image.new('RGBA', (width, height), 'white')
+        artwork = mark.resize((width * scale // 100, height * scale // 100), Image.Resampling.LANCZOS)
+        icon.alpha_composite(artwork, ((width - artwork.width) // 2, (height - artwork.height) // 2))
+        output = io.BytesIO()
+        icon.save(output, format='PNG')
+        publish(relative, output.getvalue(), baseline)
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><image width="256" height="256" href="data:image/png;base64,'
            + base64.b64encode(png).decode() + '"/></svg>\n').encode()
     for relative in ('apps/web/public/favicon.svg', 'apps/web/public/favicon-dark.svg'):
         publish(relative, svg, original(relative))
-    for relative in ('apps/desktop/resources/icon-windows.svg', 'apps/desktop/resources/icon.svg',
-                     'apps/desktop/renderer/assets/welcome-brand.svg'):
+    for relative in ('apps/desktop/resources/icon-windows.svg', 'apps/desktop/renderer/assets/welcome-brand.svg'):
         publish(relative, svg, original(relative))
+    # The generic desktop vector is the source for upstream's icon generator.
+    # Shipped Quantum icons are emitted above from the Quantum mark.
+    tile_source = 'apps/desktop/resources/icon.svg'
+    tile = original(tile_source)
+    publish(tile_source, tile, tile)
     for relative in tracked:
         if relative.startswith('apps/desktop/installer/locales/') and relative.endswith('.json'):
             edit(relative, product_text)
-    from PIL import Image, ImageDraw, ImageFont
+    font_path = Path(os.environ['WINDIR']) / 'Fonts/segoeui.ttf' if os.name == 'nt' else (
+        Path('/System/Library/Fonts/Supplemental/Arial.ttf')
+    )
+
+    def installer_font(size):
+        return ImageFont.truetype(str(font_path), size) if font_path.is_file() else ImageFont.load_default(size=size)
+
     for relative in tracked:
         if relative.startswith('apps/desktop/installer/assets/') and relative.endswith('.png'):
             baseline = original(relative)
             width, height = Image.open(io.BytesIO(baseline)).size
             dark = 'dark' in relative
             canvas = Image.new('RGBA', (width, height), (21,21,23,255) if dark else (255,255,255,255))
-            mark = Image.open(io.BytesIO(png)).convert('RGBA')
+            installer_mark = mark.copy()
             vertical = height > width
             size = min(width//2, height//3) if vertical else int(height*.8)
-            mark.thumbnail((size, size), Image.Resampling.LANCZOS)
-            x, y = ((width-mark.width)//2, height//5) if vertical else (4, (height-mark.height)//2)
-            canvas.alpha_composite(mark, (x, y))
+            installer_mark.thumbnail((size, size), Image.Resampling.LANCZOS)
+            x, y = ((width-installer_mark.width)//2, height//5) if vertical else (4, (height-installer_mark.height)//2)
+            canvas.alpha_composite(installer_mark, (x, y))
             draw = ImageDraw.Draw(canvas)
             label = 'Quantum\nHarness' if vertical else NAME
             font_size = max(9, int(width*.14) if vertical else int(height*.47))
-            font = ImageFont.truetype('C:/Windows/Fonts/segoeui.ttf', font_size)
+            font = installer_font(font_size)
             while draw.textbbox((0,0), label, font=font)[2] > (width-8 if vertical else width-size-12) and font_size > 8:
                 font_size -= 1
-                font = ImageFont.truetype('C:/Windows/Fonts/segoeui.ttf', font_size)
+                font = installer_font(font_size)
             draw.text((8 if vertical else size+10, y+size+12 if vertical else (height-font_size)//2-3), label, font=font,
                       fill='white' if dark else '#172033')
             output = io.BytesIO()
@@ -215,6 +326,10 @@ def apply():
          .replace("  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", "  if (options.unsigned && platform === 'win32') return { ...environment, DSH_DESKTOP_APP_ID: 'com.quantum.harness.next', DSH_DESKTOP_UNSIGNED: '1' }\n  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", 1)
          .replace("if (target.platform !== 'darwin' || !options.unsigned) resolveDesktopPolicyEnvironment(environment)", "if (!options.unsigned) resolveDesktopPolicyEnvironment(environment)"))
     edit('apps/web/public/manifest.webmanifest', lambda text: text.replace('DeepSeek Harness', NAME).replace('"DSH"', '"Quantum Harness"'))
+    edit('apps/web/index.html', lambda text: product_text(replace_exact(
+        text, 'name="apple-mobile-web-app-title" content="DSH"', f'name="apple-mobile-web-app-title" content="{NAME}"',
+    )))
+    edit('apps/web/vite.config.ts', product_text)
     edit('apps/desktop/scripts/smoke-packaged-runtime.ts', lambda text: product_text(text)
          .replace("import { join } from 'node:path'", "import { join } from 'node:path'\nimport { cpSync, mkdirSync } from 'node:fs'")
          .replace('const application = windows ?', 'const application = process.env.QUANTUM_SMOKE_APPLICATION_DIRECTORY ?? (windows ?')
@@ -227,6 +342,93 @@ def apply():
         "if (await pluginResponse.text() !== 'plugin route ready') throw new Error('desktop runtime: plugin HTTP route failed')",
         "const pluginBody = await pluginResponse.text()\n    if (pluginBody !== 'plugin route ready') throw new Error(`desktop runtime: plugin HTTP route failed (${pluginResponse.status}): ${pluginBody.slice(0, 250)}; ${String(Reflect.get(host, 'stderr')).slice(-6000)}`)"))
     edit('packages/client/ui-sidebar/tests/sidebar-root.client.spec.tsx', product_text)
+    for relative in ('packages/client/ui-entry-customization/tests/menu.client.spec.tsx',
+                     'packages/client/ui-plugin-manager/tests/components.client.spec.tsx',
+                     'packages/client/ui-plugin-market/tests/discover.client.spec.tsx'):
+        edit(relative, localized_product_text)
+    edit('apps/desktop/tests/welcome-renderer.client.spec.tsx', lambda text: re.sub(
+        r"(?m)^      \.\.\.heading === 'welcome-heading' .*\n", '', text,
+    ))
+    for relative in tracked:
+        if relative.startswith('apps/desktop/tests/expected/welcome/') and relative.endswith('.expected.txt'):
+            edit(relative, lambda text: re.sub(
+                r'(?m)^(Build potential\. Explore intelligence\.|组装无限可能，共探智能上限)\n', '', product_text(text),
+            ).replace('start using Harness', f'start using {NAME}'))
+    edit('packages/client/ui-settings-models/tests/welcome-notice.client.spec.tsx', lambda text: re.sub(
+        r'(?m)^      body: .*,$', f'      body: {json.dumps(WELCOME_COPY["en"])},', text,
+    ).replace("expect(zh.welcomeBody).toBe(WELCOME_NOTICE_COPY.zh.body)",
+              f'expect(zh.welcomeBody).toBe({json.dumps(WELCOME_COPY["zh"], ensure_ascii=False)})')
+     .replace("expect(dialog.querySelectorAll('p')).toHaveLength(2)", "expect(dialog.querySelectorAll('p')).toHaveLength(1)"))
+    edit('packages/client/ui-chat/tests/chat-view.client.spec.tsx', lambda text: chat_status(localized_product_text(text)))
+    edit('packages/client/ui-chat/tests/running-status.client.spec.tsx', lambda text: chat_status(text)
+         .replace("import { zh } from '../src/client/locale.ts'", """import { en, zh } from '../src/client/locale.ts'
+import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'""")
+         .replace("describe('RunningStatus', () => {", """describe('RunningStatus', () => {
+  it('uses the English label for the timer and live announcement', () => {
+    const translate = makeTranslate(en, commonEn)
+    const view = render(<RunningStatus paused={false} t={translate} />)
+    const label = () => view.container.querySelector('[data-chat-running] > :last-child')?.textContent
+    expect(label()).toBe('Thinking')
+    view.rerender(<RunningStatus startTime={1_000} paused={false} t={translate} />)
+    expect(label()).toBe('Thinking for 4s ···')
+    expect(view.getByRole('status').textContent).toBe('Thinking')
+  })
+"""))
+    for relative in ('packages/core/system-prompt/tests/system-prompt.spec.ts',
+                     'packages/core/agent-loop/tests/loop.spec.ts'):
+        edit(relative, lambda text: text.replace(UPSTREAM_IDENTITY, QUANTUM_IDENTITY))
+    edit('packages/core/agent-loop/tests/resume.spec.ts', lambda text: replace_exact(
+        text, "    const ctx2 = await mountPersistentHarness(root, new MockAdapter([textResponse('second answer')]))",
+        """    const secondAdapter = new MockAdapter([textResponse('second answer')])
+    const ctx2 = await mountPersistentHarness(root, secondAdapter)
+    ctx2.systemPrompt.section({ name: 'test:persona', order: 0, text: 'Active model: {{model}}.' })""",
+    ).replace(
+        "    const h1 = await ctx1.agents.create({ sessionId: SessionId('sess-resume'),",
+        """    // Record the identity shipped before the Quantum build, then resume it with the new Host.
+    ctx1.on('system-prompt/assemble', async (_assembly, _context, next) => {
+      const assembly = await next()
+      return { ...assembly, sections: assembly.sections.map(section => (
+        section.name === 'harness:identity' ? { ...section, text: %s } : section
+      )) }
+    })
+    const h1 = await ctx1.agents.create({ sessionId: SessionId('sess-resume'),""" % json.dumps(UPSTREAM_IDENTITY),
+    ).replace(
+        "    a2.followup(createUserMessage({ content: [{ type: 'text', text: 'second question' }]",
+        "    a2.model.select({ provider: 'mock', model: 'next-model' })\n"
+        "    a2.followup(createUserMessage({ content: [{ type: 'text', text: 'second question' }]",
+    ).replace(
+        '    const allSeqs = a2.session.snapshotEvents().map(e => e.seq)',
+        """    const system = secondAdapter.requests[0]?.messages
+      .filter(message => message.role === 'system')
+      .flatMap(message => message.content.flatMap(block => block.type === 'text' ? [block.text] : []))
+      .join('\\n')
+    expect(system?.split('\\n\\n').filter(paragraph => paragraph.startsWith('You are the AI assistant in Quantum Harness.')))
+      .toEqual([%s])
+    expect(system).toContain('Active model: next-model.')
+    expect(system).not.toContain(%s)
+    const allSeqs = a2.session.snapshotEvents().map(e => e.seq)""" % (json.dumps(QUANTUM_IDENTITY), json.dumps(UPSTREAM_IDENTITY)),
+    ))
+    edit('apps/web/tests/pwa-manifest.e2e.ts', lambda text: product_text(text)
+         .replace('content="DSH"', f'content="{NAME}"').replace("short_name: 'DSH'", f"short_name: '{NAME}'")
+         .replace('APP_ICON_VARIANTS, ICON_OUTPUT_DIRECTORY,', 'APP_ICON_VARIANTS,')
+         .replace("""        expect(Math.abs(image.radius - reference.radius * scale), variant.file).toBeLessThan(2)""",
+                  """        if (bytes === png) expect(Math.abs(image.radius - reference.radius * scale), variant.file).toBeLessThan(2)
+        else if (variant.kind === 'maskable') expect(image.radius / variant.size).toBeLessThan(MASKABLE_SAFE_RADIUS_RATIO)""")
+         .replace("""  expect(light).toContain('fill="#000"')
+  expect(dark).toContain('fill="#fff"')
+  expect(dark.replace('fill="#fff"', 'fill="#000"')).toBe(light)""", """  expect(light).toContain('href="data:image/png;base64,')
+  expect(dark).toBe(light)""")
+         .replace("""    const png = await readFile(join(ICON_OUTPUT_DIRECTORY, 'apple-touch-icon.png'))
+    const tile = tileDocument(await readFile(TILE_SOURCE, 'utf8'))""", """    const source = await readFile(TILE_SOURCE, 'utf8')
+    const png = (await renderAppIcons(source)).find(({ variant }) => variant.file === 'apple-touch-icon.png')!.png
+    const tile = tileDocument(source)""")
+         .replace("""    const tile = tileDocument(await readFile(TILE_SOURCE, 'utf8'))""",
+                  """    const regular = await readFile(join(DIST_ROOT, 'icon-512.png'))""")
+         .replace('const unscaled = await pixels(page, svgUrl(tile), size)', 'const unscaled = await pixels(page, pngUrl(regular), size)')
+         .replace('expect(scaled.radius).toBeGreaterThan(unscaled.radius * MASKABLE_ARTWORK_SCALE - 2)',
+                  'expect(scaled.radius / unscaled.radius).toBeCloseTo(0.55, 1)')
+         .replace('expect(unscaled.radius).toBeGreaterThan(MASKABLE_SAFE_RADIUS_RATIO * size)',
+                  'expect(unscaled.ink).toBeGreaterThan(0)'))
     # Quantum replaces the official account composition, not just its menu label.
     account = 'packages/client/ui-settings-account/'
     for source, destination in (

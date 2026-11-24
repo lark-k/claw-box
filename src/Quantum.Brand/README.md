@@ -4,6 +4,8 @@
 
 开发机器需要 `python -m pip install -r src/Quantum.Brand/requirements.txt`。侧栏使用 28px 图标与单行字标，首页使用较大的同款组合；品牌区域不显示版本号、提交哈希、dirty 或预览徽标。版本信息继续由“关于”提供。图标经 `/favicon.svg` 由应用自身提供，避免未发布的 CSS 图片路径导致空白标记。
 
+中文聊天状态显示「思考中」，英文显示 `Thinking`。Host 在系统提示词中使用 Quantum Harness 助手身份，并继续按当前会话的实际模型生成模型说明。本地预览时，从仓库根目录运行 `python -B src/Quantum.Brand/apply.py`，再重新构建 Web 或桌面 Host。Windows 发布脚本 `Publish-HarnessNext.ps1` 会在构建前应用覆盖。
+
 技术包名、协议标识、模型提供商名称、上游许可证及第三方归属不改名。工具、执行权限、会话和附件实现不在覆盖范围。修改后的子模块工作树不应直接提交成无法追踪的 gitlink；本目录配方才是品牌改动的维护来源。再次执行为幂等操作，未知本地修改会停止应用。生成的 `.dsh-build/quantum-brand.json` 记录图标及覆盖文件哈希。
 
 盒子入口实现由本目录的 `QuantumBox.tsx`、`quantum-box-apply.ts`、`box-settings.ts`、`quantum-companion.ts` 和本地化文件生成到固定上游。Quantum 注册分支替换官方账号客户端组合，并通过桌面专用进程提供盒子连接。连接架构和开放蓝牙加入的安全边界见 ADR 0024、0025。
