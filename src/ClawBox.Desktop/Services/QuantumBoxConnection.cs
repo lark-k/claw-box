@@ -146,7 +146,8 @@ public sealed class QuantumBoxConnection : IDisposable
 
     public async Task<Status> Reconnect(CancellationToken cancellation)
     {
-        if (profile is null) return GetStatus();
+        Status current = GetStatus();
+        if (current.Connected || profile is null) return current;
         try { return await Activate(profile, cancellation); }
         catch (RuntimeStartupException error) when (error.Kind == StartupFailureKind.Network)
         {

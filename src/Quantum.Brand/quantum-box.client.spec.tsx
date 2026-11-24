@@ -7,10 +7,101 @@ import { BoxEditor, QuantumBoxMenu, QuantumBoxSection, type BoxInjected } from '
 import type { ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { BoxSettingsFields, validBoxHost, type BoxSettings } from '../src/box-settings.ts'
 import { en, zh, type BoxKey } from '../src/client/box-locales.ts'
+import { applyQuantumBox } from '../src/client/quantum-box-apply.ts'
 
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 const globals = {} as GlobalStandardProps
 const ready: ConfigFormSnapshot<BoxSettings> = { status: 'ready', value: {}, base: {}, user: {}, revision: 7, writable: true }
+
+function connection(bridge: (request: Record<string, unknown>) => Promise<unknown>) {
+  const call = vi.fn(bridge)
+  vi.stubGlobal('quantumBox', { call })
+  const effect = vi.fn()
+  const mutate = vi.fn(async (_section: string, _operations: unknown) => ({ ok: true }))
+  const unsetCredential = vi.fn(async (_key: string) => ({ ok: true }))
+  const ctx = {
+    effect,
+    locale: { bind: () => () => '' },
+    configForms: { get: () => ({}) },
+    remote: { settings: { mutate }, credentials: {
+      set: async () => ({ ok: true }), unset: unsetCredential,
+    } },
+    slots: { inject: vi.fn(), register: (entry: unknown) => entry },
+  }
+  applyQuantumBox(ctx as unknown as Parameters<typeof applyQuantumBox>[0])
+  const inject = ctx.slots.inject.mock.calls.find(([name]) => name === 'settings.launcher')![1]
+  const { call: request } = inject().inject() as Required<BoxInjected>
+  const stop = effect.mock.calls[1]![0]()
+  return { call, request, mutate, unsetCredential, stop }
+}
+
+it.each(['error', 'dropped during activation'])('restores the tunnel and preserves the selected model after %s', async failure => {
+  vi.useFakeTimers()
+  let attempts = 0
+  const { call, request, mutate, stop } = connection(async ({ op }) => {
+    if (op === 'models') return ['box::model']
+    if (op === 'status' || op === 'disconnect') return { connected: false }
+    if (++attempts === 2) {
+      if (failure === 'error') throw new Error('Network unavailable')
+      return { connected: false, host: 'box.local' }
+    }
+    return { connected: true, localPort: attempts === 1 ? 1234 : 5678, token: 'test-token' }
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await request({ op: 'status' })).toMatchObject({ connected: true })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(await request({ op: 'status' })).toMatchObject({ connected: false })
+    expect(attempts).toBe(2)
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(attempts).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await request({ op: 'status' })).toMatchObject({ connected: true })
+    expect(mutate).toHaveBeenCalledWith('llm-pi-ai', [expect.objectContaining({
+      op: 'set', value: expect.objectContaining({ baseURL: 'http://127.0.0.1:5678/v1' }),
+    })], undefined)
+    expect(mutate.mock.calls.every(([section]) => section !== 'agent-default-model')).toBe(true)
+    await request({ op: 'disconnect' })
+    await vi.advanceTimersByTimeAsync(120000)
+    expect(attempts).toBe(3)
+    expect(call.mock.calls.map(([value]) => value.op)).toEqual(['reconnect', 'models', 'status', 'reconnect', 'reconnect', 'models', 'disconnect'])
+  } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
+})
+
+it('clears the previous endpoint and keeps the replacement paired when model preparation fails', async () => {
+  vi.useFakeTimers()
+  let replacing = false
+  const { request, mutate, unsetCredential, stop } = connection(async ({ op }) => {
+    if (op === 'models') {
+      if (replacing) throw new Error('Model catalog unavailable')
+      return ['box::model']
+    }
+    if (op === 'pair-wired') replacing = true
+    return { connected: true, localPort: replacing ? 5678 : 1234, token: 'test-token' }
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await request({ op: 'status' })).toMatchObject({ connected: true })
+    await expect(request({ op: 'pair-wired' })).resolves.toMatchObject({ connected: true, modelReady: false })
+    await expect(request({ op: 'prepare-models' })).rejects.toThrow('Model catalog unavailable')
+    expect(await request({ op: 'status' })).toMatchObject({ connected: true, modelReady: false })
+    expect(mutate).toHaveBeenLastCalledWith('llm-pi-ai', [{ op: 'unset', path: ['providers', 'quantum-box-device'] }], undefined)
+    expect(unsetCredential).toHaveBeenCalledExactlyOnceWith('QUANTUM_BOX_DEVICE_API_KEY')
+  } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
+})
+
+it('keeps a single startup reconnect pending and stops when there is no saved pairing', async () => {
+  vi.useFakeTimers()
+  let complete!: (status: unknown) => void
+  const { call, stop } = connection(() => new Promise(resolve => { complete = resolve }))
+  try {
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(call).toHaveBeenCalledExactlyOnceWith({ op: 'reconnect' })
+    complete({ connected: false })
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(call).toHaveBeenCalledTimes(1)
+  } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
+})
 
 function editor(copy: typeof en | typeof zh = zh, state = ready, save = vi.fn(async () => true)) {
   const props = { ...globals, useBox: <T,>(selector: (value: ConfigFormSnapshot<BoxSettings>) => T) => selector(state),
@@ -223,6 +314,7 @@ integrated('prepares a paired box only with an available model and retries faile
   })
   vi.stubGlobal('quantumBox', { call: nativeCall })
   mock.unary('credentials/set', { ok: true, value: undefined })
+  mock.unary('credentials/unset', { ok: true, value: undefined })
   let selections = 0
   mock.unary('settings/mutate', (namespace: string) => namespace === 'agent-default-model' && ++selections === 1
     ? { ok: false, error: { code: 'settings/rejected', message: 'test rejection', details: {} } }
@@ -233,13 +325,14 @@ integrated('prepares a paired box only with an available model and retries faile
   const entry = client.ctx.slots.entries('settings.launcher')[0]!
   const call = (entry.inject!() as BoxInjected).call!
   await expect(call({ op: 'pair-wired' })).resolves.toMatchObject({ connected: true, modelReady: false })
+  const startupMutations = mock.log.calls('settings/mutate').length
   await expect(call({ op: 'prepare-models' })).rejects.toThrow(/no available models|暂无可用模型/u)
-  expect(mock.log.calls('settings/mutate')).toHaveLength(0)
+  expect(mock.log.calls('settings/mutate')).toHaveLength(startupMutations)
   modelIds = ['box-model']
   await expect(call({ op: 'prepare-models' })).rejects.toThrow(/default box model|默认模型/u)
   await expect(call({ op: 'prepare-models' })).resolves.toMatchObject({ connected: true, modelReady: true })
   expect(selections).toBe(2)
-  expect(mock.log.calls('settings/mutate').map(entry => entry.args[0])).toEqual([
+  expect(mock.log.calls('settings/mutate').slice(startupMutations).map(entry => entry.args[0])).toEqual([
     'llm-pi-ai', 'agent-default-model', 'agent-default-model',
   ])
   expect(nativeCall.mock.calls.filter(([request]) => request.op === 'pair-wired')).toHaveLength(1)

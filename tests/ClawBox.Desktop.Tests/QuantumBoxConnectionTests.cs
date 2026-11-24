@@ -50,6 +50,7 @@ public sealed class LiveQuantumWiredTests
         Assert.True(paired.Connected);
         Assert.NotNull(paired.LocalPort);
         Assert.NotNull(paired.Model);
+        Assert.Equal(paired.LocalPort, (await box.Reconnect(deadline.Token)).LocalPort);
         box.Disconnect();
         Assert.False(box.GetStatus().Connected);
         Assert.True((await box.Reconnect(deadline.Token)).Connected);
