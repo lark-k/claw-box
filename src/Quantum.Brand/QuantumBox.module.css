@@ -19,6 +19,9 @@
 .steps li[aria-current="step"] { border-bottom-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary); font-weight: 600; }
 .steps .completedStep { border-bottom-color: #438a63; }
 .completedStep span[aria-hidden] { color: #438a63; font-weight: 700; }
+.completion { padding-block: 16px; }
+.completion h3 { margin: 0 0 6px; font-size: 18px; line-height: 26px; font-weight: 600; }
+.completion p { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 14px; line-height: 22px; }
 .visuallyHidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .methodChoices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 216px), 1fr)); gap: 12px; }
 .methodCard {
