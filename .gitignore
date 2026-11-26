@@ -1,3 +1,5 @@
+.dev
+
 **/bin/
 **/obj/
 # Frontend / JVM dependencies and generated outputs (keep dependency lock files).
