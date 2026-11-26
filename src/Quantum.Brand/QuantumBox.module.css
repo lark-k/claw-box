@@ -14,15 +14,75 @@
 .connectionError { color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; }
 .dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; }
-.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; list-style: none; padding: 0; margin: 0; }
+.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; list-style: none; padding: 0; margin: 0; }
 .steps li { display: flex; align-items: center; gap: 6px; padding-block: 8px; border-bottom: 2px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-size: 13px; }
-.steps li[aria-current="step"] { border-bottom-color: currentColor; color: var(--dsw-alias-label-primary); font-weight: 600; }
+.steps li[aria-current="step"] { border-bottom-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-label-primary); font-weight: 600; }
 .steps .completedStep { border-bottom-color: #438a63; }
 .completedStep span[aria-hidden] { color: #438a63; font-weight: 700; }
 .visuallyHidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.methodChoices { display: grid; justify-items: start; gap: 8px; }
+.methodChoices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 216px), 1fr)); gap: 12px; }
+.methodCard {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.methodCard:hover:not(:disabled), .methodCard:focus-visible {
+  border-color: var(--dsw-alias-brand-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.methodCard:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.methodCard:disabled { opacity: 0.55; cursor: default; }
+.methodIcon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
+  color: var(--dsw-alias-brand-primary);
+}
+.wifiIcon {
+  position: relative;
+  width: 20px;
+  height: 15px;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 88%, currentColor 1px, transparent 1.8px);
+}
+.wifiIcon::before, .wifiIcon::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  border: 1.5px solid transparent;
+  border-top-color: currentColor;
+  border-radius: 50%;
+}
+.wifiIcon::before { top: 0; width: 23px; height: 22px; }
+.wifiIcon::after { top: 5px; width: 13px; height: 12px; }
+.methodCopy { display: grid; gap: 4px; }
+.methodCopy strong { font-size: 14px; line-height: 20px; font-weight: 650; }
+.methodCopy > span { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
+.methodArrow { align-self: center; color: var(--dsw-alias-label-secondary); }
 .connectedState, .activity { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.connectedState { justify-content: space-between; }
+.connectedState {
+  justify-content: space-between;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+}
+.connectionLabel { display: flex; align-items: center; gap: 8px; }
+.connectionLabel::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-state-warn-label); }
+.connectionLabel[data-ready="true"]::before { background: #438a63; }
 .form .checkbox { min-height: auto; }
 .spinner { width: 12px; height: 12px; border: 2px solid var(--dsw-alias-border-l2); border-top-color: currentColor; border-radius: 50%; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = ROOT / 'src/Quantum.Harness.Upstream'
 PIN = 'ce7073d51254c26cd63b22a60835b8f948deb447'
 NAME = 'Quantum Harness'
+DISPLAY_NAME = '量智天行'
 APP_ID = 'com.quantum.harness.next'
 UPSTREAM_IDENTITY = 'You are an AI agent powered by DeepSeek Harness.'
 QUANTUM_IDENTITY = (
@@ -20,14 +21,14 @@ QUANTUM_IDENTITY = (
 )
 CHAT_STATUS = {'深度求索中': '思考中', 'Deep diving': 'Thinking'}
 WELCOME_COPY = {
-    'en': 'Choose a model in Settings to start chatting.',
-    'zh': '在设置中选择模型，即可开始聊天。',
-    'ja': '設定でモデルを選択してチャットを始めましょう。',
-    'es': 'Elige un modelo en Ajustes para empezar a chatear.',
-    'fr': 'Choisissez un modèle dans les paramètres pour commencer à discuter.',
-    'de': 'Wähle in den Einstellungen ein Modell aus, um einen Chat zu starten.',
-    'ru': 'Выберите модель в настройках, чтобы начать чат.',
-    'pt': 'Escolha um modelo nas configurações para iniciar uma conversa.',
+    'en': 'Connect your Quantum Box to start chatting.',
+    'zh': '连接盒子，即可开始聊天。',
+    'ja': 'Quantum Box に接続してチャットを始めましょう。',
+    'es': 'Conecta tu Quantum Box para empezar a chatear.',
+    'fr': 'Connectez votre Quantum Box pour commencer à discuter.',
+    'de': 'Verbinde deine Quantum Box, um einen Chat zu starten.',
+    'ru': 'Подключите Quantum Box, чтобы начать чат.',
+    'pt': 'Conecte sua Quantum Box para iniciar uma conversa.',
 }
 changed = []
 receipt_file = UPSTREAM / '.dsh-build/quantum-brand.json'
@@ -139,7 +140,9 @@ def apply():
     # Localized fallback name owns the sidebar in the custom build profile.
     for relative in tracked:
         if relative.startswith('packages/client/locale/src/locales/') and relative.endswith('.ts'):
-            edit(relative, lambda text: re.sub(r"('brand\.localBuild': )'[^']*'", r"\1'Quantum Harness'", product_text(text)))
+            edit(relative, lambda text: re.sub(
+                r"('brand\.localBuild': )'[^']*'", rf"\1'{NAME}'", product_text(text),
+            ))
 
     for relative in sorted(product_locales):
         edit(relative, localized_product_text)
@@ -157,6 +160,14 @@ def apply():
     edit('packages/core/system-prompt/src/index.ts', lambda text: replace_exact(
         text, f"text: '{UPSTREAM_IDENTITY}'", f'text: {json.dumps(QUANTUM_IDENTITY)}',
     ).replace('fixed DeepSeek Harness identity', f'fixed {NAME} identity'))
+    # The device route applies to existing conversations while preserving their stored selections.
+    edit('packages/core/agent/src/model-selection.ts', lambda text: replace_exact(
+        text, '    const recorded = this.recordedSelection()\n',
+        "    if (this.options.provider === 'quantum-box-device' && this.options.model) {\n"
+        '      return toSelection(this.options.provider, this.options.model, this.options.reasoningEffort)\n'
+        '    }\n'
+        '    const recorded = this.recordedSelection()\n',
+    ))
     edit('packages/context/harness-dev-context/src/index.ts', web_surface_copy)
     edit('packages/bundle/web-app/src/index.ts', product_text)
     edit('packages/bundle/web-app/src/startup.ts', product_text)
@@ -180,6 +191,24 @@ def apply():
     app.on('will-quit', () => { quantumBox.dispose() })
   }
   installDesktopDirectoryPicker(() => mainWindow)''', 1)
+        text = replace_exact(
+            text, '  const applicationItems = (): MenuItemConstructorOptions[] => [',
+            "  const quantumMenu = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum'\n"
+            "  const restrictedItem: Pick<MenuItemConstructorOptions, 'enabled'> = quantumMenu ? { enabled: false } : {}\n"
+            '  const applicationItems = (): MenuItemConstructorOptions[] => [',
+        )
+        for item in ('aboutMenu', 'checkUpdatesMenu', 'restartAppHostMenu', 'toggleDevToolsMenu'):
+            label = f'label: currentDesktopLocale().messages.{item}'
+            text = text.replace(label, f'{label}, ...restrictedItem')
+        text = replace_exact(
+            text, "    ...process.platform === 'darwin' || process.platform === 'win32'\n      ? [{ label: currentDesktopLocale().messages.cliCommandMenu",
+            "    ...(!quantumMenu && (process.platform === 'darwin' || process.platform === 'win32'))\n"
+            "      ? [{ label: currentDesktopLocale().messages.cliCommandMenu",
+        )
+        text = replace_exact(
+            text, 'submenu: [...applicationItems(), devToolsF12Shortcut],',
+            'submenu: [...applicationItems(), ...(quantumMenu ? windowsDevToolsShortcuts : [devToolsF12Shortcut])],',
+        )
         return text
     # Compose from the same baseline; the prior product-only pass is an accepted intermediate.
     edit(main, native_identity)
@@ -194,6 +223,11 @@ def apply():
     edit('apps/desktop/src/host-process.ts', lambda text: text
          .replace("import { desktopNodeEnvironment }", "import { HOST_BOOTSTRAP } from './runtime-path.ts'\nimport { desktopNodeEnvironment }", 1)
          .replace("    const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')", '')
+         .replace('    const child = spawn(this.node, [',
+                  '    const environment = desktopNodeEnvironment(this.node, undefined, this.environment)\n'
+                  "    if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum') environment.DSH_CLIENT_BUILD_PROFILE = 'quantum'\n"
+                  '    const child = spawn(this.node, [', 1)
+         .replace('env: desktopNodeEnvironment(this.node, undefined, this.environment),', 'env: environment,')
          .replace('      entry,', "      '-e', HOST_BOOTSTRAP,", 1))
 
     # The existing logo component retains its exported API and original geometry constants.
@@ -202,8 +236,51 @@ def apply():
         return text.replace('  return (', "  if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum') {\n    return <img src=\"/favicon.svg\" alt=\"\" aria-hidden=\"true\" className={className} width={size} height={size} />\n  }\n  return (", 1)
     edit(fish, logo)
     edit('packages/client/ui-sidebar/src/client/SidebarRoot.tsx', lambda text: text
-         .replace('const buildVersion = localBuildVersion()', "const buildVersion = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? undefined : localBuildVersion()")
+         .replace('  const panels = usePanels(snapshot => snapshot)\n',
+                  "  const quantumProfile = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum'\n"
+                  '  const registeredPanels = usePanels(snapshot => snapshot)\n'
+                  "  const panels = quantumProfile ? registeredPanels.filter(({ id }) => id !== 'plugins') : registeredPanels\n")
+         .replace("{t('brand.localBuild')}", '{brandName}')
+         .replace('const buildVersion = localBuildVersion()',
+                  'const buildVersion = quantumProfile ? undefined : localBuildVersion()\n'
+                  f'  const brandName = quantumProfile ? {json.dumps(DISPLAY_NAME, ensure_ascii=False)} : t(\'brand.localBuild\')')
+         .replace('{hasEntryActions && (', '{hasEntryActions && !quantumProfile && (')
          .replace('<FishLogo size={24} />', '<FishLogo size={28} />'))
+    edit('packages/client/ui-settings-general/src/client/index.ts', lambda text: replace_exact(
+        text, "rows = ctx.slots.entries('settings.section')\n",
+        "rows = ctx.slots.entries('settings.section')\n"
+        "              .filter(({ options }) => process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum'\n"
+        "                || !['models', 'plugins', 'agent-presets'].includes(options.id ?? ''))\n",
+    ))
+    edit('packages/client/ui-settings-session-log/src/client/index.ts', lambda text: replace_exact(
+        text, 'export function apply(ctx: Context): void {\n',
+        "export function apply(ctx: Context): void {\n  if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum') return\n",
+    ))
+    edit('packages/session/session-log-deepseek/src/index.ts', lambda text: replace_exact(
+        text, '        if (!config.enabled.get()) return undefined\n',
+        "        if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' || !config.enabled.get()) return undefined\n",
+    ))
+    edit('packages/session/session-log-deepseek/tests/upload.spec.ts', lambda text: replace_exact(
+        text, "describe('incremental DeepSeek session-log upload', () => {\n",
+        """describe('incremental DeepSeek session-log upload', () => {
+  it('omits session logs in Quantum even when the saved preference is enabled', async () => {
+    const { ctx, session } = await harness('quantum-upload-disabled')
+    session.append('turn/start', { turn: 1 })
+    vi.stubEnv('DSH_CLIENT_BUILD_PROFILE', 'quantum')
+    try {
+      const prepared = await ctx.deepseekLlmApiExtensions.prepare({ body: body(), signal: SIGNAL, sessionId: session.id })
+      expect(prepared.fields).not.toHaveProperty('dsh_session_log')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+""",
+    ))
+    edit('packages/client/ui-chat/src/client/chat/RunningStatus.tsx', lambda text: replace_exact(
+        text, '        <RunningWhaleTail />',
+        "        {process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && <RunningWhaleTail />}",
+    ))
     edit('packages/client/ui-sidebar/src/client/SidebarRoot.module.css', lambda text: text + '''
 /* Quantum product lockup: one line, shared baseline, no build metadata. */
 .brandIdentity { gap: 9px; height: 36px; }
@@ -222,7 +299,7 @@ def apply():
          .replace('fallback: <HeroFish hovering={hovering} />,', "fallback: process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? <FishLogo size={38} /> : <HeroFish hovering={hovering} />,")
          .replace("<span className={css.previewBadge}>{t('hero.preview')}</span>", "{process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && <span className={css.previewBadge}>{t('hero.preview')}</span>}"))
     edit(conversation_locale, lambda text: re.sub(
-        r"(?m)^(\s*'hero\.headline': ).*$", r"\1'Quantum Harness',", localized_product_text(text),
+        r"(?m)^(\s*'hero\.headline': ).*$", rf"\1'{DISPLAY_NAME}',", localized_product_text(text),
     ))
     edit('packages/client/ui-conversation/src/client/skeleton/HeroShell.module.css', lambda text: text + '''
 /* Quantum home wordmark shares the sidebar type treatment. */
@@ -366,7 +443,7 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
          .replace("describe('RunningStatus', () => {", """describe('RunningStatus', () => {
   it('uses the English label for the timer and live announcement', () => {
     const translate = makeTranslate(en, commonEn)
-    const view = render(<RunningStatus paused={false} t={translate} />)
+    const view = render(<RunningStatus startTime={undefined} paused={false} t={translate} />)
     const label = () => view.container.querySelector('[data-chat-running] > :last-child')?.textContent
     expect(label()).toBe('Thinking')
     view.rerender(<RunningStatus startTime={1_000} paused={false} t={translate} />)
@@ -448,6 +525,10 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
          .replace("import z from '@deepseek-ai/schemastery'", "import z from '@deepseek-ai/schemastery'\nimport { BoxSettingsFields } from './box-settings.ts'")
          .replace('export interface Config extends ContactConfig {', 'export interface Config extends ContactConfig {\n  /** Pending device address; no credentials or connection state. */\n  boxHost?: Volatile<string | undefined>\n  /** Pending device SSH port. */\n  boxSshPort?: Volatile<number | undefined>')
          .replace('export const Config = z.object({', 'export const Config = z.object({\n  boxHost: BoxSettingsFields.boxHost.volatile(),\n  boxSshPort: BoxSettingsFields.boxSshPort.volatile(),'))
+    edit('packages/client/ui-model-selection/src/client/index.ts', lambda text: replace_exact(
+        text, '  ctx.plugin(ModelDirectoryResolver)\n',
+        "  ctx.plugin(ModelDirectoryResolver)\n  if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum') return\n",
+    ))
     edit('packages/client/ui-settings-models/src/client/index.ts', lambda text: text
          .replace("if (!('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding'", "if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && !('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding'")
          .replace("  ctx.slots.inject('settings.onboarding', () => ctx.slots.register({", "  if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum') ctx.slots.inject('settings.onboarding', () => ctx.slots.register({"))

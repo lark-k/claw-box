@@ -26,7 +26,7 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.received = (self.headers.get('Authorization'), json.loads(self.rfile.read(int(self.headers['Content-Length']))))
-        self.send_response(200)
+        self.send_response(getattr(self.server, 'completion_status', 200))
         self.send_header('Content-Length', '2')
         self.end_headers()
         self.wfile.write(b'{}')
@@ -61,7 +61,7 @@ class MultiTests(unittest.TestCase):
     def test_routing_disambiguates_identical_names_and_preserves_multimodal_content(self):
         status, catalog = self.request('GET', '/v1/models')
         self.assertEqual(status, 200)
-        self.assertEqual([item['id'] for item in catalog['data']], ['0::same-model', '1::same-model'])
+        self.assertEqual([item['id'] for item in catalog['data']], ['quantum-auto', '0::same-model', '1::same-model'])
         body = {'model': '1::same-model', 'messages': [{'content': [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA=='}}]}], 'tools': [{'type': 'function'}]}
         status, _ = self.request('POST', '/v1/chat/completions', json.dumps(body).encode())
         self.assertEqual(status, 200)
@@ -73,14 +73,36 @@ class MultiTests(unittest.TestCase):
     def test_offline_server_and_replaced_model_are_reflected(self):
         self.servers[1].status = 502
         _, result = self.request('GET', '/v1/models')
-        self.assertEqual([item['id'] for item in result['data']], ['0::same-model'])
+        self.assertEqual([item['id'] for item in result['data']], ['quantum-auto', '0::same-model'])
         self.assertEqual(self.request('POST', '/v1/chat/completions', b'{"model":"1::same-model"}')[0], 404)
         self.servers[1].status = 200
         self.servers[0].model = 'replacement'
         self.relay.catalog_at = 0
         _, result = self.request('GET', '/v1/models')
-        self.assertEqual([item['id'] for item in result['data']], ['0::replacement', '1::same-model'])
+        self.assertEqual([item['id'] for item in result['data']], ['quantum-auto', '0::replacement', '1::same-model'])
         self.assertEqual(self.request('POST', '/v1/chat/completions', b'{"model":"0::same-model"}')[0], 404)
+
+    def test_auto_prefers_122b_and_falls_back_on_explicit_rejection(self):
+        self.servers[0].model = 'Qwen3.8-27B'
+        self.servers[1].model = 'Qwen3.5-122B-AWQ'
+        body = {'model': 'quantum-auto', 'messages': [{'role': 'user', 'content': 'hello'}], 'stream': True}
+        self.assertEqual(self.request('POST', '/v1/chat/completions', json.dumps(body).encode())[0], 200)
+        self.assertEqual(self.servers[1].received[1], {**body, 'model': self.servers[1].model})
+        self.assertFalse(hasattr(self.servers[0], 'received'))
+
+        self.servers[1].completion_status = 503
+        self.assertEqual(self.request('POST', '/v1/chat/completions', json.dumps(body).encode())[0], 200)
+        self.assertEqual(self.servers[0].received[1], {**body, 'model': self.servers[0].model})
+
+    def test_auto_prefers_a_newer_qwen_generation_and_does_not_replay_an_ambiguous_failure(self):
+        self.servers[0].model = 'Qwen3.5-35B'
+        self.servers[1].model = 'Qwen3.8-27B'
+        self.servers[1].completion_status = 502
+        status, payload = self.request('POST', '/v1/chat/completions', b'{"model":"quantum-auto"}')
+        self.assertEqual(status, 502)
+        self.assertEqual(payload['error']['code'], 'model_service_error')
+        self.assertEqual(self.servers[1].received[1]['model'], self.servers[1].model)
+        self.assertFalse(hasattr(self.servers[0], 'received'))
 
 
 if __name__ == '__main__': unittest.main()

@@ -1,6 +1,6 @@
 /** Quantum's pending device connection surface replaces the official account UI. */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button, Input, Menu, Modal, Toast, IconEllipsisOutlineMedium, IconLinkOutlineRegular, IconSettingsOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, Menu, Modal, Toast, IconChevronRightOutlineRegular, IconEllipsisOutlineMedium, IconLinkOutlineRegular, IconSettingsOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { BoxSettings } from '../box-settings.ts'
@@ -218,8 +218,10 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
     <StepIndicator step={step} t={t} />
     {step === 'method' && <>
       {connected && <div className={css.connectedState}>
-        <span role="status">{t(currentModelReady ? 'connected' : 'modelPending')}</span>
-        <Button type="button" disabled={busy} onClick={() => {
+        <span className={css.connectionLabel} data-ready={currentModelReady} role="status">
+          {t(currentModelReady ? 'connected' : 'modelPending')}
+        </span>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => {
           void run('disconnecting', 'disconnectFailed', async signal => {
             const result = await call({ op: 'disconnect' })
             if (!signal.aborted) setStatus(getStatus(result))
@@ -229,10 +231,20 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
       {connected && !currentModelReady && <Button type="button" disabled={busy}
         onClick={() => { void run('preparingModel', 'prepareModelFailed', prepare) }}>{t('resumeModel')}</Button>}
       <div className={css.methodChoices}>
-        <Button type="button" disabled={busy} onClick={() => choose('wired')}>{t('wired')}</Button>
-        <span className={css.hint}>{t('wiredDescription')}</span>
-        <Button type="button" disabled={busy} onClick={() => choose('wireless')}>{t('wireless')}</Button>
-        <span className={css.hint}>{t('wirelessDescription')}</span>
+        {(['wired', 'wireless'] as const).map(method => (
+          <button key={method} className={css.methodCard} type="button" disabled={busy}
+            aria-labelledby={`${fieldId}-${method}-label`} aria-describedby={`${fieldId}-${method}-hint`}
+            onClick={() => choose(method)}>
+            <span className={css.methodIcon} aria-hidden="true">
+              {method === 'wired' ? <IconLinkOutlineRegular size={22} /> : <span className={css.wifiIcon} />}
+            </span>
+            <span className={css.methodCopy}>
+              <strong id={`${fieldId}-${method}-label`}>{t(method)}</strong>
+              <span id={`${fieldId}-${method}-hint`}>{t(method === 'wired' ? 'wiredDescription' : 'wirelessDescription')}</span>
+            </span>
+            <span className={css.methodArrow} aria-hidden="true"><IconChevronRightOutlineRegular size={16} /></span>
+          </button>
+        ))}
       </div>
     </>}
     {step === 'connect' && <form className={css.form} onSubmit={event => { event.preventDefault(); if (canConnect) void pair() }}>

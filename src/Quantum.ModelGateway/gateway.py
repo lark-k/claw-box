@@ -14,6 +14,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 
+AUTO_MODEL = 'quantum-auto'
+MODEL_REJECTIONS = {404, 410, 429, 503}
+
+
+def model_priority(route):
+    _, model = route
+    size_match = re.search(r'(?:^|[^a-z0-9])(\d+(?:\.\d+)?)b(?:$|[^a-z0-9])', model, re.I)
+    version_match = re.search(r'\bqwen[- ]?(\d+)(?:\.(\d+))?', model, re.I)
+    size = float(size_match[1]) if size_match else 0
+    major, minor = (int(version_match[1]), int(version_match[2] or 0)) if version_match else (0, 0)
+    return size == 122, major, minor, size
+
+
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -159,7 +172,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.multi:
             catalog = self.server.discover()
             if self.command == 'GET':
-                payload = json.dumps({'object': 'list', 'data': [{'id': key, 'object': 'model'} for key in catalog]}).encode()
+                ids = [AUTO_MODEL, *catalog] if catalog else []
+                payload = json.dumps({'object': 'list', 'data': [{'id': key, 'object': 'model'} for key in ids]}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(payload)))
@@ -170,37 +184,54 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 request = json.loads(body)
                 model = request.get('model') if isinstance(request, dict) else None
-                route = catalog.get(model) if isinstance(model, str) else None
+                automatic = model == AUTO_MODEL
+                route = catalog.get(model) if isinstance(model, str) and not automatic else None
                 # Existing paired clients may still send the previously configured raw ID.
                 # Admit it only when exactly one discovered upstream serves that ID.
-                if route is None and model == self.server.config.get('model'):
+                if not automatic and route is None and model == self.server.config.get('model'):
                     matches = [value for value in catalog.values() if value[1] == model]
                     route = matches[0] if len(matches) == 1 else None
-                if route is None:
-                    self.error(404, 'model_unavailable')
-                    return
-                entry, actual_model = route
-                request['model'] = actual_model
-                body = json.dumps(request, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             except (ValueError, TypeError):
                 self.error(400, 'invalid_request')
                 return
-        else:
-            entry = self.server.entries[0]
+            candidates = sorted(catalog.values(), key=model_priority, reverse=True) if automatic else (
+                [route] if route is not None else [])
+            if not candidates:
+                self.error(503 if automatic else 404, 'model_unavailable')
+                return
+            for entry, actual_model in candidates:
+                request['model'] = actual_model
+                encoded = json.dumps(request, separators=(',', ':')).encode('utf-8')
+                if self.forward(entry, encoded, automatic):
+                    return
+            self.error(503, 'model_service_unavailable')
+            return
+        self.forward(self.server.entries[0], body)
+
+    def forward(self, entry, body, automatic=False):
+        """Return False only if an automatic route can safely try another model."""
         _, endpoint, credential = entry
-        upstream = self.server.connection(endpoint, 300)
+        upstream = self.server.connection(endpoint, 5 if automatic else 300)
         started = False
         try:
-            # Fixed target and routes; no client headers, redirects or automatic retries.
+            if automatic:
+                try:
+                    upstream.connect()
+                    upstream.sock.settimeout(300)
+                except (OSError, http.client.HTTPException):
+                    return False
+            # The target and headers come from the selected catalog entry.
             upstream.request(self.command, self.path, body=body, headers={
                 'Authorization': 'Bearer ' + credential,
                 'Content-Type': 'application/json', 'Accept-Encoding': 'identity',
             })
             response = upstream.getresponse()
             if response.status != 200:
+                if automatic and response.status in MODEL_REJECTIONS:
+                    return False
                 # Do not expose upstream diagnostics that could contain secrets.
                 self.error(response.status if 400 <= response.status < 600 else 502, 'model_service_error')
-                return
+                return True
             self.send_response(200)
             self.send_header('Content-Type', response.getheader('Content-Type', 'application/json'))
             self.send_header('Cache-Control', 'no-store')
@@ -217,6 +248,7 @@ class Handler(BaseHTTPRequestHandler):
             # After headers, close the stream without synthesizing a success/DONE.
         finally:
             upstream.close()
+        return True
 
 
 def authorized(config, header):

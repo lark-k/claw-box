@@ -25,6 +25,21 @@ type BoxConnection = {
 }
 const getBridge = () => (globalThis as { quantumBox?: NativeBridge }).quantumBox
 const pollInterval = 5000
+const automaticModel = 'quantum-auto'
+
+/** Compatibility ordering for boxes that still return individual upstream models. */
+function preferredBoxModel(ids: readonly string[]): string | undefined {
+  if (ids.includes(automaticModel)) return automaticModel
+  const ranked = ids.map(id => {
+    const name = id.slice(id.indexOf('::') >= 0 ? id.indexOf('::') + 2 : 0)
+    const size = Number(/(?:^|[^a-z0-9])(\d+(?:\.\d+)?)b(?:$|[^a-z0-9])/iu.exec(name)?.[1] ?? 0)
+    const version = /\bqwen[- ]?(\d+)(?:\.(\d+))?/iu.exec(name)
+    return { id, size, major: Number(version?.[1] ?? 0), minor: Number(version?.[2] ?? 0) }
+  })
+  ranked.sort((a, b) => Number(b.size === 122) - Number(a.size === 122)
+    || b.major - a.major || b.minor - a.minor || b.size - a.size)
+  return ranked[0]?.id
+}
 
 function isConnected(value: unknown): value is { connected: true } {
   return typeof value === 'object' && value !== null && 'connected' in value && value.connected === true
@@ -46,6 +61,7 @@ export function applyQuantumBox(ctx: Context): void {
   let pending = 0
   let queue = Promise.resolve()
   let lastModels = ''
+  let lastSelected: string | undefined
   let lastRefresh = 0
 
   const status = () => ({ connected: active !== undefined, modelReady, connectionMode: active?.connectionMode })
@@ -69,14 +85,14 @@ export function applyQuantumBox(ctx: Context): void {
     if (!credential.ok) throw new Error(t('removeCredentialFailed'))
     providerMayExist = false
   }
-  const configureModels = async (bridge: NativeBridge, connection: BoxConnection, select: boolean) => {
+  const configureModels = async (bridge: NativeBridge, connection: BoxConnection, requireModel: boolean) => {
     lastRefresh = Date.now()
     const value = await bridge.call({ op: 'models' })
     if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || id.length === 0 || id.length > 290))
       throw new Error(t('invalidModelList'))
-    const ids = [...new Set(value as string[])]
-    const firstModel = ids[0]
-    if (select && firstModel === undefined) throw new Error(t('noModels'))
+    const ids = [...new Set(value as string[])].sort()
+    const preferred = preferredBoxModel(ids)
+    if (requireModel && preferred === undefined) throw new Error(t('noModels'))
     const signature = JSON.stringify([connection.localPort, connection.contextWindow, ids])
     if (lastModels === '') {
       providerMayExist = true
@@ -93,14 +109,15 @@ export function applyQuantumBox(ctx: Context): void {
       if (!provider.ok) throw new Error(t('configureModelFailed'))
       lastModels = signature
     }
-    if (select && firstModel !== undefined) {
+    if (preferred !== undefined && preferred !== lastSelected) {
       const selection = await ctx.remote.settings.mutate('agent-default-model', [
-        { op: 'set', path: ['provider'], value: 'quantum-box-device' }, { op: 'set', path: ['model'], value: firstModel },
+        { op: 'set', path: ['provider'], value: 'quantum-box-device' }, { op: 'set', path: ['model'], value: preferred },
         { op: 'unset', path: ['reasoningEffort'] },
       ], undefined)
       if (!selection.ok) throw new Error(t('selectModelFailed'))
+      lastSelected = preferred
     }
-    return firstModel !== undefined
+    return preferred !== undefined
   }
   const connect = async (bridge: NativeBridge, request: Record<string, unknown>) => {
     const value = await bridge.call(request)
@@ -135,8 +152,7 @@ export function applyQuantumBox(ctx: Context): void {
           if (active !== undefined) await removeModel()
           return status()
         }
-        await configureModels(bridge, active, true)
-        modelReady = true
+        modelReady = await configureModels(bridge, active, true)
         return status()
       }
       if (request.op === 'disconnect') {
@@ -154,7 +170,7 @@ export function applyQuantumBox(ctx: Context): void {
       const live = await bridge.call({ op: 'status' }).catch(() => undefined)
       if (isConnected(live) && 'localPort' in live && live.localPort === active.localPort) {
         if (lastModels !== '' && Date.now() - lastRefresh >= 30000)
-          await configureModels(bridge, active, false)
+          modelReady = await configureModels(bridge, active, false)
         return
       }
       await removeModel()

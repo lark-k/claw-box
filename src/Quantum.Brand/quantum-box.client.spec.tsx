@@ -2,11 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
+import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import { BoxEditor, QuantumBoxMenu, QuantumBoxSection, type BoxInjected } from '../src/client/QuantumBox.tsx'
 import type { ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { BoxSettingsFields, validBoxHost, type BoxSettings } from '../src/box-settings.ts'
-import { en, zh, type BoxKey } from '../src/client/box-locales.ts'
+import { en, zh } from '../src/client/box-locales.ts'
 import { applyQuantumBox } from '../src/client/quantum-box-apply.ts'
 
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
@@ -35,7 +36,7 @@ function connection(bridge: (request: Record<string, unknown>) => Promise<unknow
   return { call, request, mutate, unsetCredential, stop }
 }
 
-it.each(['error', 'dropped during activation'])('restores the tunnel and preserves the selected model after %s', async failure => {
+it.each(['error', 'dropped during activation'])('restores the tunnel without rewriting the same model after %s', async failure => {
   vi.useFakeTimers()
   let attempts = 0
   const { call, request, mutate, stop } = connection(async ({ op }) => {
@@ -60,11 +61,35 @@ it.each(['error', 'dropped during activation'])('restores the tunnel and preserv
     expect(mutate).toHaveBeenCalledWith('llm-pi-ai', [expect.objectContaining({
       op: 'set', value: expect.objectContaining({ baseURL: 'http://127.0.0.1:5678/v1' }),
     })], undefined)
-    expect(mutate.mock.calls.every(([section]) => section !== 'agent-default-model')).toBe(true)
+    expect(mutate.mock.calls.filter(([section]) => section === 'agent-default-model')).toHaveLength(1)
     await request({ op: 'disconnect' })
     await vi.advanceTimersByTimeAsync(120000)
     expect(attempts).toBe(3)
     expect(call.mock.calls.map(([value]) => value.op)).toEqual(['reconnect', 'models', 'status', 'reconnect', 'reconnect', 'models', 'disconnect'])
+  } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
+})
+
+it('prefers 122B on older boxes, refreshes unavailable models and uses the automatic route when offered', async () => {
+  vi.useFakeTimers()
+  const preferred = 'server1::Qwen3.5-122B-AWQ'
+  const newer = 'server3::Qwen3.8-27B'
+  const larger = 'server2::Qwen3.5-35B-A3B-256K'
+  let ids = [larger, newer, preferred]
+  const { mutate, stop } = connection(async ({ op }) => {
+    if (op === 'models') return ids
+    return { connected: true, localPort: 1234, token: 'test-token' }
+  })
+  const selected = () => mutate.mock.calls.filter(([section]) => section === 'agent-default-model')
+    .map(([, operations]) => (operations as { value?: string }[])[1]?.value)
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(selected()).toEqual([preferred])
+    ids = [larger, newer]
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(selected()).toEqual([preferred, newer])
+    ids = ['quantum-auto', larger, newer, preferred]
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(selected()).toEqual([preferred, newer, 'quantum-auto'])
   } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
 })
 
@@ -105,7 +130,7 @@ it('keeps a single startup reconnect pending and stops when there is no saved pa
 
 function editor(copy: typeof en | typeof zh = zh, state = ready, save = vi.fn(async () => true)) {
   const props = { ...globals, useBox: <T,>(selector: (value: ConfigFormSnapshot<BoxSettings>) => T) => selector(state),
-    save, t: (key: BoxKey) => copy[key] }
+    save, t: makeTranslate(copy) }
   render(<BoxEditor {...props} />)
   return { props, save }
 }
@@ -160,7 +185,7 @@ it('prevents saving before settings load or when writes are unavailable', () => 
 function desktopProps(call: NonNullable<BoxInjected['call']>) {
   return {
     ...globals, useBox: <T,>(selector: (value: ConfigFormSnapshot<BoxSettings>) => T) => selector(ready),
-    save: vi.fn(async () => true), call, t: (key: BoxKey) => zh[key], announceConnected: vi.fn(),
+    save: vi.fn(async () => true), call, t: makeTranslate(zh), announceConnected: vi.fn(),
   }
 }
 
@@ -290,6 +315,7 @@ integrated('Quantum registers box UI without account streams, login or official 
   vi.stubEnv('DSH_CLIENT_BUILD_PROFILE', 'quantum')
   const c = await start()
   expect(c.ctx.slots.entries('settings.section').some(entry => entry.options.id === 'quantum-box')).toBe(true)
+  expect(c.ctx.slots.entries('conversation.input.model')).toHaveLength(0)
   expect(c.ctx.slots.entries('settings.section').some(entry => entry.options.id === 'account')).toBe(false)
   expect(c.ctx.slots.entries('settings.onboarding').some(entry => entry.options.id === 'deepseek-official')).toBe(false)
   expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'desktop-onboarding')).toBe(false)
@@ -323,7 +349,8 @@ integrated('prepares a paired box only with an available model and retries faile
   const client = await start()
   await waitFor(() => expect(nativeCall).toHaveBeenCalledWith({ op: 'reconnect' }))
   const entry = client.ctx.slots.entries('settings.launcher')[0]!
-  const call = (entry.inject!() as BoxInjected).call!
+  const value: object = entry.inject!()
+  const call = (value as BoxInjected).call!
   await expect(call({ op: 'pair-wired' })).resolves.toMatchObject({ connected: true, modelReady: false })
   const startupMutations = mock.log.calls('settings/mutate').length
   await expect(call({ op: 'prepare-models' })).rejects.toThrow(/no available models|暂无可用模型/u)
