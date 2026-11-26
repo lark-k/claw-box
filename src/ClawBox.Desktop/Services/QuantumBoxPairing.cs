@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -28,28 +30,70 @@ public static class QuantumBoxPairing
     public static async Task<QuantumBoxPairingResult> PairWireless(
         ulong address, string identityFile, string? expectedIdentity, byte[]? joinSecret, CancellationToken cancellation, QuantumWifiRequest? wifi = null, bool selectedByUser = false)
     {
-        BluetoothNetwork link = await BluetoothNetwork.Connect(address, cancellation);
-        try
+        string? verifiedIdentity = null;
+        bool wifiWriteStarted = false;
+        for (int attempt = 0; ; attempt++)
         {
-            JsonElement info = await link.Info(cancellation);
-            string? observed = info.GetProperty("identity").GetString();
-            (string selectedIdentity, bool open) = SelectIdentity(observed, expectedIdentity, joinSecret is not null, selectedByUser);
-            using WirelessSession session = new(link, new WirelessProtocol(identityFile, selectedIdentity, false, joinSecret, open));
-            await session.Authenticate(cancellation);
-            WirelessStatus status = await EnsureWifi(wifi, session.Status, session.Scan, async (network, request, token) =>
+            if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(1), cancellation);
+            var (link, info) = await RetryDiscovery(async token =>
             {
-                await session.Send(new { op = "configure", ssid = network.Ssid, ssid_bytes = network.Bytes, password = request.Password, security = request.Security, hidden = false }, token);
+                BluetoothNetwork candidate = await BluetoothNetwork.Connect(address, token);
+                try { return (candidate, await candidate.Info(token)); }
+                catch { candidate.Dispose(); throw; }
             }, cancellation);
-            JsonElement model = await session.Send(new { op = "model_setup" }, cancellation);
-            string? name = model.GetProperty("model").GetString();
-            string? token = model.GetProperty("token").GetString();
-            if (string.IsNullOrWhiteSpace(name) || name.Length > 256 || string.IsNullOrWhiteSpace(token) || token.Length < 32 || token.Length > 128 ||
-                model.GetProperty("port").GetInt32() != 18792) throw new WirelessException("model_setup_failed");
-            int? context = model.TryGetProperty("contextWindow", out JsonElement size) ? size.GetInt32() : null;
-            if (context is not null && (context < 1 || context > 10485760)) throw new WirelessException("model_setup_failed");
-            return new(session.Identity, session.HostKey, status.Addresses, name, token, context);
+            using (link)
+            {
+                bool recovering = verifiedIdentity is not null;
+                byte[]? secret = recovering ? null : joinSecret;
+                string? observed = info.GetProperty("identity").GetString();
+                (string selectedIdentity, bool open) = SelectIdentity(observed, verifiedIdentity ?? expectedIdentity, secret is not null, !recovering && selectedByUser);
+                using WirelessSession session = new(link, new WirelessProtocol(identityFile, selectedIdentity, false, secret, open));
+                WirelessStatus status;
+                try
+                {
+                    await session.Authenticate(cancellation, () => verifiedIdentity = session.Identity);
+                    status = wifiWriteStarted
+                        ? await WaitForWifi(wifi!, session.Status, cancellation, Task.Delay)
+                        : await EnsureWifi(wifi, session.Status, session.Scan, async (network, request, token) =>
+                        {
+                            wifiWriteStarted = true;
+                            await session.Send(new { op = "configure", ssid = network.Ssid, ssid_bytes = network.Bytes, password = request.Password, security = request.Security, hidden = false }, token);
+                        }, cancellation);
+                }
+                catch (WirelessException error) when (attempt == 0 && error.Code is "bluetooth_connection" or "response_timeout" or "session_expired")
+                {
+                    // A Wi-Fi write that may have reached the box is followed only by reads on the verified device.
+                    continue;
+                }
+                JsonElement model = await session.Send(new { op = "model_setup" }, cancellation);
+                string? name = model.GetProperty("model").GetString();
+                string? token = model.GetProperty("token").GetString();
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(token) || name.Length > 256 || token.Length < 32 || token.Length > 128 ||
+                    model.GetProperty("port").GetInt32() != 18792) throw new WirelessException("model_setup_failed");
+                int? context = model.TryGetProperty("contextWindow", out JsonElement size) ? size.GetInt32() : null;
+                if (context is not null && (context < 1 || context > 10485760)) throw new WirelessException("model_setup_failed");
+                return new(session.Identity, session.HostKey, status.Addresses, name, token, context);
+            }
         }
-        catch { link.Dispose(); throw; }
+    }
+
+    internal static async Task<T> RetryDiscovery<T>(Func<CancellationToken, Task<T>> read, CancellationToken cancellation,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
+    {
+        delay ??= Task.Delay;
+        for (int attempt = 0; ; attempt++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            using CancellationTokenSource probe = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            probe.CancelAfter(TimeSpan.FromSeconds(12));
+            try { return await read(probe.Token); }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && probe.IsCancellationRequested)
+            {
+                if (attempt == 2) throw new WirelessException("bluetooth_connection");
+            }
+            catch (WirelessException error) when (attempt < 2 && error.Code is "bluetooth_connection" or "bluetooth_unavailable") { }
+            await delay(TimeSpan.FromSeconds(attempt + 1), cancellation);
+        }
     }
 
     internal static (string Identity, bool Open) SelectIdentity(string? observed, string? expected, bool hasJoinSecret, bool selectedByUser)
@@ -65,15 +109,38 @@ public static class QuantumBoxPairing
         Func<CancellationToken, Task<WirelessStatus>> readStatus,
         Func<CancellationToken, Task<WirelessNetwork[]>> scan,
         Func<WirelessNetwork, QuantumWifiRequest, CancellationToken, Task> configure,
-        CancellationToken cancellation)
+        CancellationToken cancellation, Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
+        delay ??= Task.Delay;
         WirelessStatus current = await readStatus(cancellation);
-        if (wifi is null || current.Connected && wifi.SsidBytes is not null && current.SsidBytes == wifi.SsidBytes)
-            return current;
-        WirelessNetwork[] networks = await scan(cancellation);
-        WirelessNetwork? match = networks.FirstOrDefault(network => network.Bytes == wifi.SsidBytes);
+        if (wifi is null) return current;
+        if (current.Connected && wifi.SsidBytes is not null && current.SsidBytes == wifi.SsidBytes)
+            return HasIpv4(current) ? current : await WaitForWifi(wifi, readStatus, cancellation, delay);
+        WirelessNetwork? match = null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (attempt > 0) await delay(TimeSpan.FromSeconds(attempt), cancellation);
+            match = (await scan(cancellation)).FirstOrDefault(network => network.Bytes == wifi.SsidBytes);
+            if (match is not null) break;
+        }
         if (match is null) throw new CurrentWifiException("盒子未发现电脑当前的 Wi-Fi，请检查信号和频段。");
         await configure(match, wifi, cancellation);
-        return await readStatus(cancellation);
+        return await WaitForWifi(wifi, readStatus, cancellation, delay);
     }
+
+    internal static async Task<WirelessStatus> WaitForWifi(QuantumWifiRequest wifi, Func<CancellationToken, Task<WirelessStatus>> read,
+        CancellationToken cancellation, Func<TimeSpan, CancellationToken, Task> delay)
+    {
+        for (int attempt = 0; attempt <= 8; attempt++)
+        {
+            if (attempt > 0) await delay(TimeSpan.FromSeconds(4), cancellation);
+            WirelessStatus current = await read(cancellation);
+            if (current.Connected && wifi.SsidBytes is not null && current.SsidBytes == wifi.SsidBytes && HasIpv4(current))
+                return current;
+        }
+        throw new CurrentWifiException("盒子还没有从当前 Wi-Fi 获得可用的 IPv4 地址，请检查路由器后重试。");
+    }
+
+    private static bool HasIpv4(WirelessStatus status) => status.Addresses.Any(address =>
+        IPAddress.TryParse(address, out IPAddress? ip) && ip.AddressFamily == AddressFamily.InterNetwork && !ip.Equals(IPAddress.Any));
 }

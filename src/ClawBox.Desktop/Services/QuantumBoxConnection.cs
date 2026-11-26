@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -63,8 +64,7 @@ public sealed class QuantumBoxConnection : IDisposable
     {
         QuantumModelTunnel current = tunnel ?? throw new InvalidOperationException("盒子未连接。");
         Profile active = profile ?? throw new InvalidOperationException("盒子未连接。");
-        using HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
-        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", active.Token);
+        using HttpClient http = CreateGatewayClient(active, TimeSpan.FromSeconds(20), 1024 * 1024);
         using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{current.LocalPort}/v1/models", cancellation);
         response.EnsureSuccessStatusCode();
         byte[] bytes = await response.Content.ReadAsByteArrayAsync(cancellation);
@@ -74,6 +74,64 @@ public sealed class QuantumBoxConnection : IDisposable
             .Select(item => item.GetProperty("id").GetString())
             .Where(id => !string.IsNullOrWhiteSpace(id) && id.Length <= 290 && !id.Any(char.IsControl))
             .Select(id => id!).Distinct(StringComparer.Ordinal).Take(64).ToArray();
+    }
+
+    // Only called during user-initiated setup. No user content or tools enter the probe.
+    public async Task<bool> VerifyModel(string model, CancellationToken cancellation)
+    {
+        if (string.IsNullOrWhiteSpace(model) || model.Length > 290 || model.Any(char.IsControl)) throw new ArgumentException("模型标识无效。");
+        QuantumModelTunnel current = tunnel ?? throw new InvalidOperationException("盒子未连接。");
+        Profile active = profile ?? throw new InvalidOperationException("盒子未连接。");
+        using HttpClient http = CreateGatewayClient(active, TimeSpan.FromSeconds(45), 64 * 1024);
+        using StringContent request = new(JsonSerializer.Serialize(new
+        {
+            model,
+            messages = new[] { new { role = "user", content = "Reply OK." } },
+            stream = true,
+            max_tokens = 1,
+            chat_template_kwargs = new { enable_thinking = false },
+        }), Encoding.UTF8, "application/json");
+        try
+        {
+            using HttpResponseMessage response = await http.PostAsync($"http://127.0.0.1:{current.LocalPort}/v1/chat/completions", request, cancellation);
+            response.EnsureSuccessStatusCode();
+            if (!HasCompletedModelProbe(await response.Content.ReadAsStringAsync(cancellation)))
+                throw new JsonException();
+            return true;
+        }
+        catch (Exception error) when (error is HttpRequestException or JsonException ||
+                                     error is OperationCanceledException && !cancellation.IsCancellationRequested)
+        {
+            throw new RuntimeStartupException(StartupFailureKind.Network, "已连到盒子，但模型服务没有返回有效应答。请重试模型验证。");
+        }
+    }
+
+    internal static bool HasCompletedModelProbe(string text)
+    {
+        using StringReader lines = new(text);
+        bool finished = false;
+        while (lines.ReadLine() is string line)
+        {
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            string payload = line[5..].Trim();
+            if (payload == "[DONE]") return finished;
+            using JsonDocument chunk = JsonDocument.Parse(payload);
+            JsonElement root = chunk.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("error", out _)) return false;
+            if (!root.TryGetProperty("choices", out JsonElement choices) || choices.ValueKind != JsonValueKind.Array) continue;
+            finished |= choices.EnumerateArray().Any(choice => choice.ValueKind == JsonValueKind.Object &&
+                choice.TryGetProperty("finish_reason", out JsonElement reason) && reason.ValueKind == JsonValueKind.String &&
+                reason.GetString() is "stop" or "length");
+        }
+        return false;
+    }
+
+    private static HttpClient CreateGatewayClient(Profile profile, TimeSpan timeout, int responseLimit)
+    {
+        HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
+        { Timeout = timeout, MaxResponseContentBufferSize = responseLimit };
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", profile.Token);
+        return http;
     }
 
     public async Task<Status> PairWireless(ulong address, string? host, int port, byte[]? joinSecret,
@@ -170,10 +228,19 @@ public sealed class QuantumBoxConnection : IDisposable
         try
         {
             await candidate.Connect(cancellation);
-            using HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
-            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", next.Token);
-            using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{candidate.LocalPort}/v1/models", cancellation);
-            response.EnsureSuccessStatusCode();
+            using HttpClient http = CreateGatewayClient(next, TimeSpan.FromSeconds(15), 1024 * 1024);
+            try
+            {
+                using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{candidate.LocalPort}/v1/models", cancellation);
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    throw new RuntimeStartupException(StartupFailureKind.Authentication, "盒子模型服务拒绝了当前电脑的授权。");
+                response.EnsureSuccessStatusCode();
+            }
+            catch (Exception error) when (error is HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError } ||
+                                         error is OperationCanceledException && !cancellation.IsCancellationRequested)
+            {
+                throw new RuntimeStartupException(StartupFailureKind.Network, "已建立网络连接，但盒子的模型服务暂未就绪。请稍后重试。");
+            }
             BoardSetup.RejectLinkedFile(profilePath);
             BoardSetup.AtomicWrite(profilePath, JsonSerializer.Serialize(next, Json));
             QuantumModelTunnel? previous = tunnel;

@@ -18,13 +18,27 @@ function connection(bridge: (request: Record<string, unknown>) => Promise<unknow
   const call = vi.fn(bridge)
   vi.stubGlobal('quantumBox', { call })
   const effect = vi.fn()
-  const mutate = vi.fn(async (_section: string, _operations: unknown) => ({ ok: true }))
+  let models: { id: string }[] = []
+  let selection = { provider: '', model: '' }
+  const mutate = vi.fn(async (section: string, operations: unknown) => {
+    const ops = operations as { op: 'set' | 'unset'; path: string[]; value?: unknown }[]
+    if (section === 'llm-pi-ai') {
+      models = (ops[0]?.value as { models?: typeof models } | undefined)?.models ?? []
+    } else if (section === 'agent-default-model') {
+      selection = { provider: String(ops[0]?.value ?? ''), model: String(ops[1]?.value ?? '') }
+    }
+    return { ok: true }
+  })
+  const modelCatalog = vi.fn(async () => ({
+    ok: true,
+    value: { default: selection, groups: models.length === 0 ? [] : [{ id: 'quantum-box-device', models }] },
+  }))
   const unsetCredential = vi.fn(async (_key: string) => ({ ok: true }))
   const ctx = {
     effect,
     locale: { bind: () => () => '' },
     configForms: { get: () => ({}) },
-    remote: { settings: { mutate }, credentials: {
+    remote: { session: { modelCatalog }, settings: { mutate }, credentials: {
       set: async () => ({ ok: true }), unset: unsetCredential,
     } },
     slots: { inject: vi.fn(), register: (entry: unknown) => entry },
@@ -33,7 +47,7 @@ function connection(bridge: (request: Record<string, unknown>) => Promise<unknow
   const inject = ctx.slots.inject.mock.calls.find(([name]) => name === 'settings.launcher')![1]
   const { call: request } = inject().inject() as Required<BoxInjected>
   const stop = effect.mock.calls[1]![0]()
-  return { call, request, mutate, unsetCredential, stop }
+  return { call, request, mutate, modelCatalog, unsetCredential, stop }
 }
 
 it.each(['error', 'dropped during activation'])('restores the tunnel without rewriting the same model after %s', async failure => {
@@ -128,6 +142,56 @@ it('keeps a single startup reconnect pending and stops when there is no saved pa
   } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
 })
 
+it('waits for the Host adapter and a verified model reply before reporting ready', async () => {
+  vi.useFakeTimers()
+  let finishProbe!: (value: boolean) => void
+  const probe = new Promise<boolean>(resolve => { finishProbe = resolve })
+  const tunnel = { connected: true, localPort: 1234, token: 'test-token' }
+  const { call, request, modelCatalog, mutate, stop } = connection(async ({ op }) => {
+    if (op === 'reconnect') return { connected: false }
+    if (op === 'models') return ['quantum-auto']
+    if (op === 'verify-model') return probe
+    return tunnel
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    await request({ op: 'pair-wireless' })
+    modelCatalog.mockResolvedValueOnce({ ok: true, value: { default: { provider: '', model: '' }, groups: [] } })
+    const ready = request({ op: 'prepare-models' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(call).not.toHaveBeenCalledWith({ op: 'verify-model', model: 'quantum-auto' })
+    expect(await request({ op: 'status' })).toMatchObject({ connected: true, modelReady: false })
+    await vi.advanceTimersByTimeAsync(250)
+    expect(call).toHaveBeenCalledWith({ op: 'verify-model', model: 'quantum-auto' })
+    expect(await request({ op: 'status' })).toMatchObject({ connected: true, modelReady: false })
+    expect(mutate.mock.calls.some(([section]) => section === 'agent-default-model')).toBe(false)
+    finishProbe(true)
+    await expect(ready).resolves.toMatchObject({ connected: true, modelReady: true })
+  } finally { stop(); vi.useRealTimers() }
+})
+
+it('can retry model verification without submitting Wi-Fi credentials again', async () => {
+  vi.useFakeTimers()
+  let modelVerified = false
+  const tunnel = { connected: true, localPort: 1234, token: 'test-token' }
+  const { call, request, stop } = connection(async ({ op }) => {
+    if (op === 'reconnect') return { connected: false }
+    if (op === 'models') return ['quantum-auto']
+    if (op === 'verify-model') return modelVerified
+    return tunnel
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    await request({ op: 'pair-wireless' })
+    await expect(request({ op: 'prepare-models' })).rejects.toThrow()
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(await request({ op: 'status' })).toMatchObject({ connected: true, modelReady: false })
+    modelVerified = true
+    await expect(request({ op: 'prepare-models' })).resolves.toMatchObject({ connected: true, modelReady: true })
+    expect(call.mock.calls.filter(([request]) => request.op === 'pair-wireless')).toHaveLength(1)
+  } finally { stop(); vi.useRealTimers() }
+})
+
 function editor(copy: typeof en | typeof zh = zh, state = ready, save = vi.fn(async () => true)) {
   const props = { ...globals, useBox: <T,>(selector: (value: ConfigFormSnapshot<BoxSettings>) => T) => selector(state),
     save, t: makeTranslate(copy) }
@@ -216,6 +280,7 @@ it('keeps the chat dialog open until the model is ready, then announces success 
   await openBoxDialog()
   pairWired()
   await screen.findByText(zh.preparingModel)
+  expect((screen.getByRole('progressbar', { name: zh.connectionProgress }) as HTMLProgressElement).value).toBe(2)
   expect(call).toHaveBeenCalledWith({ op: 'pair-wired', host: '192.168.137.2', port: 22, password: 'test-password' })
   expect(screen.getByRole('dialog', { name: zh.title })).toBeTruthy()
   expect(props.announceConnected).not.toHaveBeenCalled()
@@ -226,24 +291,60 @@ it('keeps the chat dialog open until the model is ready, then announces success 
 })
 
 it('automatically searches for wireless boxes and closes Settings when ready', async () => {
+  let finishSearch!: (devices: { address: string; name: string }[]) => void
+  const discovery = new Promise<{ address: string; name: string }[]>(resolve => { finishSearch = resolve })
   const call = vi.fn(async (request: Record<string, unknown>) => {
     if (request.op === 'current-wifi') return { name: 'Office Wi-Fi' }
-    if (request.op === 'discover') return [{ address: '42', name: 'Quantum Box' }]
+    if (request.op === 'discover') return discovery
     return { connected: request.op !== 'status', modelReady: request.op === 'prepare-models' }
   })
   const props = desktopProps(call)
   const close = vi.fn()
   render(<QuantumBoxSection {...props} close={close} />)
   fireEvent.click(screen.getByRole('button', { name: zh.wireless }))
+  const search = await screen.findByRole('status')
+  expect(search.textContent).toBe(zh.scanning)
+  expect(search.parentElement?.querySelector('label')?.textContent).toBe(zh.selectBox)
+  const password = screen.getByLabelText(zh.wifiPassword) as HTMLInputElement
+  expect(password.readOnly).toBe(true)
+  expect(document.getElementById(password.getAttribute('aria-describedby')!)?.textContent).toBe(zh.wifiScanPending)
+  fireEvent.change(password, { target: { value: 'ignored-while-searching' } })
+  expect(password.value).toBe('')
+  await act(async () => { finishSearch([{ address: '42', name: 'Quantum Box' }]) })
   await screen.findByRole('option', { name: 'Quantum Box' })
+  expect(screen.queryByText(zh.scanning)).toBeNull()
+  expect(screen.queryByText(zh.wifiScanPending)).toBeNull()
+  expect(password.readOnly).toBe(false)
   expect((screen.getByLabelText(zh.wifiSsid) as HTMLInputElement).value).toBe('Office Wi-Fi')
   expect(screen.queryByLabelText(zh.pairingCode)).toBeNull()
-  fireEvent.change(screen.getByLabelText(zh.selectBox), { target: { value: '42' } })
+  expect((screen.getByLabelText(zh.selectBox) as HTMLSelectElement).value).toBe('42')
   fireEvent.change(screen.getByLabelText(zh.wifiPassword), { target: { value: 'test-password' } })
   fireEvent.click(screen.getByRole('button', { name: zh.connect }))
   await waitFor(() => expect(close).toHaveBeenCalledTimes(1))
   expect(call).toHaveBeenCalledWith({ op: 'pair-wireless', address: '42', port: 22, wifi: { password: 'test-password' } })
   expect(props.announceConnected).toHaveBeenCalledTimes(1)
+})
+
+it('defaults to the strongest box and preserves a manual choice while it is still discoverable', async () => {
+  const strongest = { address: '1', name: 'Nearest box', signal: -35 }
+  const other = { address: '2', name: 'Other box', signal: -65 }
+  let nearby = [strongest, other]
+  const call = vi.fn(async (request: Record<string, unknown>) => {
+    if (request.op === 'current-wifi') return { name: 'Office Wi-Fi' }
+    if (request.op === 'discover') return nearby
+    return { connected: false }
+  })
+  render(<BoxEditor {...desktopProps(call)} />)
+  fireEvent.click(screen.getByRole('button', { name: zh.wireless }))
+  const box = screen.getByLabelText(zh.selectBox) as HTMLSelectElement
+  await waitFor(() => expect(box.value).toBe('1'))
+  fireEvent.change(box, { target: { value: '2' } })
+  const searchAgain = screen.getByRole('button', { name: zh.scanAgain })
+  fireEvent.click(searchAgain)
+  await waitFor(() => expect(box.value).toBe('2'))
+  nearby = [strongest]
+  fireEvent.click(searchAgain)
+  await waitFor(() => expect(box.value).toBe('1'))
 })
 
 it.each([
@@ -381,6 +482,7 @@ integrated('prepares a paired box only with an available model and retries faile
   let connected = false
   const nativeCall = vi.fn(async (request: Record<string, unknown>) => {
     if (request.op === 'models') return modelIds
+    if (request.op === 'verify-model') return true
     if (request.op === 'pair-wired') connected = true
     return connected ? paired : { connected: false }
   })
@@ -388,9 +490,21 @@ integrated('prepares a paired box only with an available model and retries faile
   mock.unary('credentials/set', { ok: true, value: undefined })
   mock.unary('credentials/unset', { ok: true, value: undefined })
   let selections = 0
-  mock.unary('settings/mutate', (namespace: string) => namespace === 'agent-default-model' && ++selections === 1
-    ? { ok: false, error: { code: 'settings/rejected', message: 'test rejection', details: {} } }
-    : { ok: true, value: undefined })
+  let registered = false
+  let activeModel = false
+  mock.unary('settings/mutate', (namespace: string, operations: { op: string }[]) => {
+    if (namespace === 'llm-pi-ai') registered = operations[0]?.op === 'set'
+    if (namespace === 'agent-default-model') {
+      if (++selections === 1) return { ok: false, error: { code: 'settings/rejected', message: 'test rejection', details: {} } }
+      activeModel = true
+    }
+    return { ok: true, value: undefined }
+  })
+  mock.unary('session/modelCatalog', () => ({ ok: true, value: {
+    default: activeModel ? { provider: 'quantum-box-device', model: 'box-model' } : { provider: '', model: '' },
+    groups: registered ? [{ id: 'quantum-box-device', name: 'Quantum Box', models: [{ id: 'box-model', name: 'Box model' }] }] : [],
+    routableProviders: registered ? ['quantum-box-device'] : [], failures: [],
+  } }))
 
   const client = await start()
   await waitFor(() => expect(nativeCall).toHaveBeenCalledWith({ op: 'reconnect' }))
