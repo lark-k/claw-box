@@ -77,6 +77,17 @@ const steps: { id: SetupStep; label: BoxKey }[] = [
   { id: 'models', label: 'prepareModel' },
 ]
 
+const wirelessSetupPrompts = {
+  WIFI_LOCATION_ACCESS_DENIED: {
+    title: 'wifiLocationTitle', description: 'wifiLocationInstructions', notice: 'wifiLocationBlocked',
+    openLabel: 'openLocationSettings', operation: 'open-location-settings',
+  },
+  BLUETOOTH_OFF: {
+    title: 'bluetoothOffTitle', description: 'bluetoothInstructions', notice: 'bluetoothOff',
+    openLabel: 'openBluetoothSettings', operation: 'open-bluetooth-settings',
+  },
+} as const
+
 function getStatus(value: unknown): BoxStatus | undefined {
   if (typeof value === 'object' && value !== null && 'connected' in value && typeof value.connected === 'boolean')
     return value as BoxStatus
@@ -99,6 +110,7 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
   const [status, setStatus] = useState<BoxStatus>()
   const [activity, setActivity] = useState<BoxKey>()
   const [error, setError] = useState('')
+  const [setupIssue, setSetupIssue] = useState<{ code: keyof typeof wirelessSetupPrompts; settingsFailed?: boolean }>()
   const [password, setPassword] = useState('')
   const [wifiPassword, setWifiPassword] = useState('')
   const [ssid, setSsid] = useState('')
@@ -148,6 +160,13 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
     const message = cause instanceof Error
       ? cause.message.replace(/^Error invoking remote method 'quantum-box:call': Error: /u, '')
       : ''
+    if (message === 'WIFI_LOCATION_ACCESS_DENIED' || message === 'BLUETOOTH_OFF') {
+      if (message === 'WIFI_LOCATION_ACCESS_DENIED') setSsid('')
+      else { setDevices([]); setDevice('') }
+      setSetupIssue({ code: message })
+      setError(t(wirelessSetupPrompts[message].notice))
+      return
+    }
     setError(/\p{Script=Han}/u.test(message) ? message : t(fallback))
   }
 
@@ -155,14 +174,15 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
     setDevices([])
     setDevice('')
     setSsid('')
-    const [nearby, wifi] = await Promise.allSettled([call({ op: 'discover' }), call({ op: 'current-wifi' })])
+    // Check Wi-Fi before the Bluetooth scan so permission errors appear immediately.
+    const wifi = await call({ op: 'current-wifi' })
     if (signal.aborted) return
-    if (nearby.status === 'rejected') throw nearby.reason
-    const found = Array.isArray(nearby.value) ? nearby.value as Device[] : []
+    if (typeof wifi === 'object' && wifi !== null && 'name' in wifi && typeof wifi.name === 'string')
+      setSsid(wifi.name)
+    const nearby = await call({ op: 'discover' })
+    if (signal.aborted) return
+    const found = Array.isArray(nearby) ? nearby as Device[] : []
     setDevices(found)
-    if (wifi.status === 'rejected') throw wifi.reason
-    if (typeof wifi.value === 'object' && wifi.value !== null && 'name' in wifi.value && typeof wifi.value.name === 'string')
-      setSsid(wifi.value.name)
     if (found.length === 0) setError(t('noBoxes'))
   })
 
@@ -285,6 +305,19 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
     </div>}
     {activity && <div className={css.activity} role="status"><span aria-hidden="true" className={css.spinner} />{t(activity)}</div>}
     {error && <div className={css.connectionError} role="alert">{error}</div>}
+    {setupIssue !== undefined && <Modal open title={t(wirelessSetupPrompts[setupIssue.code].title)} closeLabel={t('close')}
+      description={t(wirelessSetupPrompts[setupIssue.code].description)} onClose={() => setSetupIssue(undefined)}
+      footer={<>
+        <Button type="button" onClick={() => { setSetupIssue(undefined); void scanWireless() }}>{t('setupSettingsRetry')}</Button>
+        <Button type="button" variant="primary" data-modal-autofocus onClick={() => {
+          const signal = lifetime.current?.signal
+          void call({ op: wirelessSetupPrompts[setupIssue.code].operation }).catch(() => {
+            if (!signal?.aborted) setSetupIssue(current => current === setupIssue ? { ...current, settingsFailed: true } : current)
+          })
+        }}>{t(wirelessSetupPrompts[setupIssue.code].openLabel)}</Button>
+      </>}>
+      {setupIssue.settingsFailed && <div className={css.connectionError} role="alert">{t('openSetupSettingsFailed')}</div>}
+    </Modal>}
   </div>
 }
 

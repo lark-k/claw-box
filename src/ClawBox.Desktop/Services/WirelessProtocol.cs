@@ -25,6 +25,7 @@ public sealed class WirelessException(string code) : InvalidOperationException(M
         "wifi_setup_required" => "未能通过当前网络连接原盒子。如果更换了 Wi-Fi，请通过蓝牙为盒子设置新网络；已有配对会保留。",
         "saved_network_missing" => "盒子中没有找到该网络的已保存配置，请输入密码后连接。",
         "unsupported_security" => "当前网络需要尚未支持的认证方式，请选择个人 Wi-Fi 或手机热点。",
+        "bluetooth_off" => "电脑蓝牙已关闭，请在 Windows 设置中开启蓝牙后重试。",
         "bluetooth_unavailable" => "蓝牙不可用，请在电脑设置中开启蓝牙，并将盒子放在附近。",
         "bluetooth_connection" => "蓝牙连接中断或设备未响应，请靠近盒子后重新连接。",
         "session_expired" or "invalid_sequence" => "本次配网连接已失效，请重新连接盒子。软件不会自动重复提交网络配置。",

@@ -33,10 +33,13 @@ while (await Console.In.ReadLineAsync() is string line)
     {
         string message = error switch
         {
+            WirelessException { Code: "bluetooth_off" } => "BLUETOOTH_OFF",
             WirelessException wireless => wireless.Message,
             SetupException setup => setup.Message,
             RuntimeStartupException startup => startup.Message,
             ArgumentException => "连接信息无效，请检查后重试。",
+            // Electron IPC retains the error message; pass a code the UI can localize.
+            CurrentWifiException { LocationAccessDenied: true } => "WIFI_LOCATION_ACCESS_DENIED",
             CurrentWifiException wifi => wifi.Message,
             OperationCanceledException => "连接超时，请检查盒子和网络。",
             _ => "连接未完成，请检查盒子、密码和网络后重试。",

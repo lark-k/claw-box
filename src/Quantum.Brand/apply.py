@@ -15,9 +15,16 @@ NAME = 'Quantum Harness'
 DISPLAY_NAME = '量智天行'
 APP_ID = 'com.quantum.harness.next'
 UPSTREAM_IDENTITY = 'You are an AI agent powered by DeepSeek Harness.'
-QUANTUM_IDENTITY = (
+PREVIOUS_QUANTUM_IDENTITY = (
     f'You are the AI assistant in {NAME}. When asked who you are, introduce yourself as the {NAME} assistant. '
     'If asked which model you use, report the active model if known.'
+)
+QUANTUM_IDENTITY = (
+    f'You are {DISPLAY_NAME}, the user’s AI assistant. '
+    f'When asked who you are, answer briefly in the user’s language using only the name {DISPLAY_NAME}. '
+    f'For example, in Chinese: “我是{DISPLAY_NAME}，你的 AI 助手。” '
+    'Do not mention former brands, upstream frameworks, or underlying models in your self-introduction. '
+    'Use your current name even if the question or earlier replies suggest another identity.'
 )
 CHAT_STATUS = {'深度求索中': '思考中', 'Deep diving': 'Thinking'}
 WELCOME_COPY = {
@@ -158,8 +165,8 @@ def apply():
         product_text(text), '        <p id="welcome-description">{m.welcomeDescription}</p>\n', '',
     ))
     edit('packages/core/system-prompt/src/index.ts', lambda text: replace_exact(
-        text, f"text: '{UPSTREAM_IDENTITY}'", f'text: {json.dumps(QUANTUM_IDENTITY)}',
-    ).replace('fixed DeepSeek Harness identity', f'fixed {NAME} identity'))
+        text, f"text: '{UPSTREAM_IDENTITY}'", f'text: {json.dumps(QUANTUM_IDENTITY, ensure_ascii=False)}',
+    ).replace('fixed DeepSeek Harness identity', f'fixed {DISPLAY_NAME} identity'))
     # The device route applies to existing conversations while preserving their stored selections.
     edit('packages/core/agent/src/model-selection.ts', lambda text: replace_exact(
         text, '    const recorded = this.recordedSelection()\n',
@@ -186,6 +193,10 @@ def apply():
     ipcMain.handle('quantum-box:call', (event, request: unknown) => {
       assertDesktopSender(event, ['app'])
       if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('Rejected box command')
+      if (process.platform === 'win32' && typeof request === 'object' && request !== null && 'op' in request) {
+        if (request.op === 'open-location-settings') return shell.openExternal('ms-settings:privacy-location')
+        if (request.op === 'open-bluetooth-settings') return shell.openExternal('ms-settings:bluetooth')
+      }
       return quantumBox.call(request)
     })
     app.on('will-quit', () => { quantumBox.dispose() })
@@ -455,20 +466,25 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
                      'packages/core/agent-loop/tests/loop.spec.ts'):
         edit(relative, lambda text: text.replace(UPSTREAM_IDENTITY, QUANTUM_IDENTITY))
     edit('packages/core/agent-loop/tests/resume.spec.ts', lambda text: replace_exact(
-        text, "    const ctx2 = await mountPersistentHarness(root, new MockAdapter([textResponse('second answer')]))",
+        text,
+        "  it('resume reloads a persisted session: history + turn numbering continue, no duplicate seqs', async () => {",
+        f"  it.each({json.dumps([UPSTREAM_IDENTITY, PREVIOUS_QUANTUM_IDENTITY])})(\n"
+        "    'resume reloads a persisted session with an earlier identity: %s', async legacyIdentity => {",
+    ).replace(
+        "    const ctx2 = await mountPersistentHarness(root, new MockAdapter([textResponse('second answer')]))",
         """    const secondAdapter = new MockAdapter([textResponse('second answer')])
     const ctx2 = await mountPersistentHarness(root, secondAdapter)
     ctx2.systemPrompt.section({ name: 'test:persona', order: 0, text: 'Active model: {{model}}.' })""",
     ).replace(
         "    const h1 = await ctx1.agents.create({ sessionId: SessionId('sess-resume'),",
-        """    // Record the identity shipped before the Quantum build, then resume it with the new Host.
+        """    // Persist an earlier identity before resuming with the current Host.
     ctx1.on('system-prompt/assemble', async (_assembly, _context, next) => {
       const assembly = await next()
       return { ...assembly, sections: assembly.sections.map(section => (
-        section.name === 'harness:identity' ? { ...section, text: %s } : section
+        section.name === 'harness:identity' ? { ...section, text: legacyIdentity } : section
       )) }
     })
-    const h1 = await ctx1.agents.create({ sessionId: SessionId('sess-resume'),""" % json.dumps(UPSTREAM_IDENTITY),
+    const h1 = await ctx1.agents.create({ sessionId: SessionId('sess-resume'),""",
     ).replace(
         "    a2.followup(createUserMessage({ content: [{ type: 'text', text: 'second question' }]",
         "    a2.model.select({ provider: 'mock', model: 'next-model' })\n"
@@ -479,11 +495,10 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
       .filter(message => message.role === 'system')
       .flatMap(message => message.content.flatMap(block => block.type === 'text' ? [block.text] : []))
       .join('\\n')
-    expect(system?.split('\\n\\n').filter(paragraph => paragraph.startsWith('You are the AI assistant in Quantum Harness.')))
-      .toEqual([%s])
+    expect(system?.split('\\n\\n')).toContain(%s)
     expect(system).toContain('Active model: next-model.')
-    expect(system).not.toContain(%s)
-    const allSeqs = a2.session.snapshotEvents().map(e => e.seq)""" % (json.dumps(QUANTUM_IDENTITY), json.dumps(UPSTREAM_IDENTITY)),
+    expect(system).not.toContain(legacyIdentity)
+    const allSeqs = a2.session.snapshotEvents().map(e => e.seq)""" % json.dumps(QUANTUM_IDENTITY, ensure_ascii=False),
     ))
     edit('apps/web/tests/pwa-manifest.e2e.ts', lambda text: product_text(text)
          .replace('content="DSH"', f'content="{NAME}"').replace("short_name: 'DSH'", f"short_name: '{NAME}'")

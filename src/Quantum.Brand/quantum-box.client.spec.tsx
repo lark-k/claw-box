@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
@@ -244,6 +244,52 @@ it('automatically searches for wireless boxes and closes Settings when ready', a
   await waitFor(() => expect(close).toHaveBeenCalledTimes(1))
   expect(call).toHaveBeenCalledWith({ op: 'pair-wireless', address: '42', port: 22, wifi: { password: 'test-password' } })
   expect(props.announceConnected).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  { failedOp: 'current-wifi', code: 'WIFI_LOCATION_ACCESS_DENIED', title: zh.wifiLocationTitle,
+    instructions: zh.wifiLocationInstructions, label: zh.openLocationSettings, settingsOp: 'open-location-settings' },
+  { failedOp: 'discover', code: 'BLUETOOTH_OFF', title: zh.bluetoothOffTitle,
+    instructions: zh.bluetoothInstructions, label: zh.openBluetoothSettings, settingsOp: 'open-bluetooth-settings' },
+])('opens the right Windows settings for $code and retries within the box dialog', async scenario => {
+  let readyToSearch = false
+  const call = vi.fn(async (request: Record<string, unknown>) => {
+    if (request.op === scenario.failedOp && !readyToSearch)
+      throw new Error(`Error invoking remote method 'quantum-box:call': Error: ${scenario.code}`)
+    if (request.op === 'current-wifi') return { name: 'Office Wi-Fi' }
+    if (request.op === 'discover') return [{ address: '42', name: 'Quantum Box' }]
+    return { connected: false }
+  })
+  render(<QuantumBoxMenu {...desktopProps(call)} wide settingsOpen={false} openSettings={vi.fn()} openOnboarding={vi.fn()} />)
+  await openBoxDialog()
+  fireEvent.click(screen.getByRole('button', { name: zh.wireless }))
+  const prompt = await screen.findByRole('dialog', { name: scenario.title })
+  expect(within(prompt).getByText(scenario.instructions)).toBeTruthy()
+  if (scenario.failedOp === 'current-wifi') expect(call).not.toHaveBeenCalledWith({ op: 'discover' })
+  fireEvent.click(within(prompt).getByRole('button', { name: scenario.label }))
+  expect(call).toHaveBeenCalledWith({ op: scenario.settingsOp })
+  readyToSearch = true
+  fireEvent.click(within(prompt).getByRole('button', { name: zh.setupSettingsRetry }))
+  await screen.findByRole('option', { name: 'Quantum Box' })
+  expect(screen.queryByRole('dialog', { name: scenario.title })).toBeNull()
+  expect(screen.getByRole('dialog', { name: zh.title })).toBeTruthy()
+  expect((screen.getByLabelText(zh.wifiSsid) as HTMLInputElement).value).toBe('Office Wi-Fi')
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it.each([
+  { failedOp: 'current-wifi', message: '电脑当前没有连接 Wi-Fi，请先连接 Wi-Fi 再重试。' },
+  { failedOp: 'discover', message: '蓝牙不可用，请在电脑设置中开启蓝牙，并将盒子放在附近。' },
+])('keeps a regular $failedOp error on the connection page', async ({ failedOp, message }) => {
+  const call = vi.fn(async (request: Record<string, unknown>) => {
+    if (request.op === failedOp) throw new Error(message)
+    if (request.op === 'current-wifi') return { name: 'Office Wi-Fi' }
+    return { connected: false }
+  })
+  render(<BoxEditor {...desktopProps(call)} />)
+  fireEvent.click(screen.getByRole('button', { name: zh.wireless }))
+  expect((await screen.findByRole('alert')).textContent).toBe(message)
+  expect(screen.queryByRole('dialog')).toBeNull()
 })
 
 it('keeps a pairing failure on the connection step and clears the password', async () => {

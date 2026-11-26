@@ -55,11 +55,18 @@ public sealed class BluetoothNetwork : IWirelessLink
     private GattSession? gattSession;
     private GattCharacteristic? info, request, response;
     private bool disposed;
-    public static async Task<NearbyBoard[]> Discover(CancellationToken cancellation)
+    private static async Task<Radio> RequireRadioOn(CancellationToken cancellation)
     {
         BluetoothAdapter? adapter = await BluetoothAdapter.GetDefaultAsync().AsTask(cancellation);
-        if (adapter is null || !adapter.IsLowEnergySupported || (await adapter.GetRadioAsync().AsTask(cancellation)).State != RadioState.On)
-            throw new WirelessException("bluetooth_unavailable");
+        Radio? radio = adapter?.IsLowEnergySupported == true ? await adapter.GetRadioAsync().AsTask(cancellation) : null;
+        if (radio?.State == RadioState.Off) throw new WirelessException("bluetooth_off");
+        if (radio is null || radio.State != RadioState.On) throw new WirelessException("bluetooth_unavailable");
+        return radio;
+    }
+
+    public static async Task<NearbyBoard[]> Discover(CancellationToken cancellation)
+    {
+        Radio radio = await RequireRadioOn(cancellation);
         NearbyBoardDiscovery boards = new();
         BluetoothLEAdvertisementWatcher watcher = new() { ScanningMode = BluetoothLEScanningMode.Active, AllowExtendedAdvertisements = true };
         watcher.Received += (_, args) =>
@@ -73,6 +80,7 @@ public sealed class BluetoothNetwork : IWirelessLink
             await Task.Delay(TimeSpan.FromSeconds(12), cancellation);
             // Keep listening automatically when an initial scan misses intermittent advertisements.
             if (boards.Results().Length == 0) await Task.Delay(TimeSpan.FromSeconds(12), cancellation);
+            if (radio.State == RadioState.Off) throw new WirelessException("bluetooth_off");
             if (watcher.Status == BluetoothLEAdvertisementWatcherStatus.Aborted) throw new WirelessException("bluetooth_unavailable");
             return boards.Results();
         }
@@ -80,6 +88,7 @@ public sealed class BluetoothNetwork : IWirelessLink
     }
     public static async Task<BluetoothNetwork> Connect(ulong address, CancellationToken cancellation)
     {
+        await RequireRadioOn(cancellation);
         BluetoothNetwork link = new();
         using CancellationTokenRegistration cancel = cancellation.Register(link.Dispose);
         try
