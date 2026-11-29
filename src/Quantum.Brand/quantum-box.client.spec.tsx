@@ -85,9 +85,9 @@ it.each(['error', 'dropped during activation'])('restores the tunnel without rew
 
 it('prefers 122B on older boxes, refreshes unavailable models and uses the automatic route when offered', async () => {
   vi.useFakeTimers()
-  const preferred = 'server1::Qwen3.5-122B-AWQ'
-  const newer = 'server3::Qwen3.8-27B'
-  const larger = 'server2::Qwen3.5-35B-A3B-256K'
+  const preferred = 'legacy1::Qwen3.5-122B-AWQ'
+  const newer = 'legacy3::Qwen3.8-27B'
+  const larger = 'legacy2::Qwen3.5-35B-A3B-256K'
   let ids = [larger, newer, preferred]
   const { mutate, stop } = connection(async ({ op }) => {
     if (op === 'models') return ids
@@ -104,6 +104,30 @@ it('prefers 122B on older boxes, refreshes unavailable models and uses the autom
     ids = ['quantum-auto', larger, newer, preferred]
     await vi.advanceTimersByTimeAsync(30000)
     expect(selected()).toEqual([preferred, newer, 'quantum-auto'])
+  } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
+})
+
+it('keeps one hidden automatic model while the 5090 changes its model ID', async () => {
+  vi.useFakeTimers()
+  let ids = ['server1::Qwen3.5-122B-AWQ', 'server2::P40']
+  const { mutate, stop } = connection(async ({ op }) => {
+    if (op === 'models') return ids
+    return { connected: true, localPort: 1234, token: 'test-token' }
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mutate).toHaveBeenCalledWith('llm-pi-ai', [expect.objectContaining({
+      value: expect.objectContaining({
+        retryPolicy: { mode: 'normal', maxRetries: 0 },
+        models: [expect.objectContaining({ id: 'quantum-box-auto' })],
+      }),
+    })], undefined)
+    expect(mutate.mock.calls.filter(([section]) => section === 'agent-default-model')[0]?.[1])
+      .toContainEqual({ op: 'set', path: ['model'], value: 'quantum-box-auto' })
+    ids = ['server2::P40', 'server1::GLM-5.3-Flash']
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(mutate.mock.calls.filter(([section]) => section === 'llm-pi-ai')).toHaveLength(1)
+    expect(mutate.mock.calls.filter(([section]) => section === 'agent-default-model')).toHaveLength(1)
   } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
 })
 

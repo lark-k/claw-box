@@ -86,6 +86,45 @@ def replace_exact(text, old, new):
     return text.replace(old, new, 1)
 
 
+def apply_box_routing(text):
+    for old, new in (
+        ("import { toStreamChunks } from './stream.ts'\n",
+         "import { toStreamChunks } from './stream.ts'\n"
+         "import { QuantumBoxRouter } from './box-routing.ts'\n"
+         "import { boxAutomaticRoute } from './box-routing-policy.ts'\n"),
+        ('  private snapshot: PiAiSnapshot | undefined\n',
+         '  private snapshot: PiAiSnapshot | undefined\n'
+         '  private boxRouter: { base: string; router: QuantumBoxRouter } | undefined\n'),
+        ('    const updates = conversationUpdates(model)\n    // pi-ai collapses',
+         '''    let boxRoute: ReturnType<QuantumBoxRouter['forTurn']> | undefined
+    if (options.provider === 'quantum-box-device' && options.model === boxAutomaticRoute) {
+      if (this.boxRouter?.base !== model.baseUrl) {
+        this.boxRouter = { base: model.baseUrl, router: new QuantumBoxRouter(model.baseUrl) }
+      }
+      boxRoute = this.boxRouter.router.forTurn(options.signal)
+    }
+    const updates = conversationUpdates(model)
+    // pi-ai collapses'''),
+        ('        signal: watchdog.signal,\n        headers: requestHeaders',
+         '        signal: watchdog.signal,\n'
+         '        ...(boxRoute === undefined ? {} : { fetch: boxRoute.fetch }),\n'
+         '        headers: requestHeaders'),
+        ('          yield result.value\n',
+         "          if (result.value.type === 'finish' && result.value.reason.kind === 'error') {\n"
+         '            boxRoute?.fail(result.value.reason.failure.code)\n'
+         '          }\n'
+         '          yield result.value\n'),
+        ("      if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {\n",
+         "      if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {\n"
+         "        boxRoute?.fail('TIMEOUT')\n"),
+        ('      throw error\n    } finally {\n      consumer.abort',
+         "      if (error instanceof LlmError) boxRoute?.fail(error.code)\n"
+         '      throw error\n    } finally {\n      consumer.abort'),
+    ):
+        text = replace_exact(text, old, new)
+    return text
+
+
 def chat_status(text):
     for old, new in CHAT_STATUS.items():
         text = text.replace(old, new)
@@ -527,6 +566,7 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
     account = 'packages/client/ui-settings-account/'
     for source, destination in (
         ('box-settings.ts', 'src/box-settings.ts'),
+        ('box-routing-policy.ts', 'src/client/box-routing-policy.ts'),
         ('box-locales.ts', 'src/client/box-locales.ts'),
         ('QuantumBox.tsx', 'src/client/QuantumBox.tsx'),
         ('QuantumBox.module.css', 'src/client/QuantumBox.module.css'),
@@ -550,6 +590,12 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
          .replace("if (!('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding'", "if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && !('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding'")
          .replace("  ctx.slots.inject('settings.onboarding', () => ctx.slots.register({", "  if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum') ctx.slots.inject('settings.onboarding', () => ctx.slots.register({"))
     apply_box_failures(edit, publish, replace_exact, product_text)
+    llm = 'packages/llm/llm-pi-ai/'
+    for source in ('box-routing.ts', 'box-routing-policy.ts'):
+        publish(llm + 'src/' + source, (Path(__file__).parent / source).read_bytes())
+    publish(llm + 'tests/box-routing.spec.ts',
+            (ROOT / 'tests/Quantum.BoxRouting.Tests/box-routing.spec.ts').read_bytes())
+    edit(llm + 'src/adapter.ts', apply_box_routing)
     receipt = UPSTREAM / '.dsh-build/quantum-brand.json'
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_text(json.dumps(dict(name=NAME, appId=APP_ID, upstream=PIN,

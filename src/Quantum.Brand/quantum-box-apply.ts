@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { BoxSettings } from '../box-settings.ts'
 import { validBoxHost } from '../box-settings.ts'
 import { en, zh, type BoxKey } from './box-locales.ts'
+import { boxAutomaticRoute, orderedBoxModels } from './box-routing-policy.ts'
 import { QuantumBoxMenu, QuantumBoxSection, QuantumBoxToast, type BoxInjected } from './QuantumBox.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -129,12 +130,15 @@ export function applyQuantumBox(ctx: Context): void {
     if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || id.length === 0 || id.length > 290))
       throw new Error(t('invalidModelList'))
     const ids = [...new Set(value as string[])].sort()
-    const preferred = preferredBoxModel(ids)
+    const ordered = orderedBoxModels(ids)
+    const routed = ordered.length > 0
+    const preferred = routed ? boxAutomaticRoute : preferredBoxModel(ids)
     if (preferred === undefined) {
       if (verifyInference) throw new Error(t('noModels'))
       return false
     }
-    const signature = JSON.stringify([connection.localPort, connection.contextWindow, ids])
+    const configuredIds = routed ? [boxAutomaticRoute] : ids
+    const signature = JSON.stringify([connection.localPort, connection.contextWindow, configuredIds])
     if (lastModels === '') {
       providerMayExist = true
       const credential = await ctx.remote.credentials.set('QUANTUM_BOX_DEVICE_API_KEY', connection.token)
@@ -145,14 +149,23 @@ export function applyQuantumBox(ctx: Context): void {
         displayName: 'Quantum Box', apiKeyEnv: 'QUANTUM_BOX_DEVICE_API_KEY', api: 'openai-completions',
         baseURL: `http://127.0.0.1:${connection.localPort}/v1`,
         compat: { supportsDeveloperRole: false, maxTokensField: 'max_tokens', thinkingFormat: 'chat-template', chatTemplateKwargs: { enable_thinking: { $var: 'thinking.enabled' } } },
-        models: ids.map(id => ({ id, input: ['text', 'image'], reasoningEfforts: { off: null, medium: 'medium' }, ...(connection.contextWindow ? { contextWindow: connection.contextWindow } : {}) })),
+        ...(routed ? { retryPolicy: { mode: 'normal', maxRetries: 0 } } : {}),
+        models: configuredIds.map(id => ({ id, input: ['text', 'image'], reasoningEfforts: { off: null, medium: 'medium' }, ...(connection.contextWindow ? { contextWindow: connection.contextWindow } : {}) })),
       } }], undefined)
       if (!provider.ok) throw new Error(t('configureModelFailed'))
       lastModels = signature
     }
     const catalog = await waitForHostModel(preferred)
-    if (verifyInference && await bridge.call({ op: 'verify-model', model: preferred }) !== true)
-      throw new Error(t('prepareModelFailed'))
+    if (verifyInference) {
+      let verified = false
+      for (const model of routed ? ordered : [preferred]) {
+        if (await bridge.call({ op: 'verify-model', model }).catch(() => false) === true) {
+          verified = true
+          break
+        }
+      }
+      if (!verified) throw new Error(t('prepareModelFailed'))
+    }
     if (catalog.default.provider !== boxProvider || catalog.default.model !== preferred) {
       const selection = await ctx.remote.settings.mutate('agent-default-model', [
         { op: 'set', path: ['provider'], value: boxProvider }, { op: 'set', path: ['model'], value: preferred },
