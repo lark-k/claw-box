@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from box_failure_overlay import apply_box_failures, box_failure_chat_tests, box_failure_locale
 
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = ROOT / 'src/Quantum.Harness.Upstream'
@@ -153,7 +154,7 @@ def apply():
 
     for relative in sorted(product_locales):
         edit(relative, localized_product_text)
-    edit(chat_locale, lambda text: chat_status(localized_product_text(text)))
+    edit(chat_locale, lambda text: box_failure_locale(chat_status(localized_product_text(text))))
     edit(models_locale, model_settings_copy)
     edit(desktop_locale, lambda text: re.sub(
         r'(?m)^  welcomeDescription: .*\n', '', re.sub(
@@ -447,7 +448,8 @@ def apply():
     ).replace("expect(zh.welcomeBody).toBe(WELCOME_NOTICE_COPY.zh.body)",
               f'expect(zh.welcomeBody).toBe({json.dumps(WELCOME_COPY["zh"], ensure_ascii=False)})')
      .replace("expect(dialog.querySelectorAll('p')).toHaveLength(2)", "expect(dialog.querySelectorAll('p')).toHaveLength(1)"))
-    edit('packages/client/ui-chat/tests/chat-view.client.spec.tsx', lambda text: chat_status(localized_product_text(text)))
+    edit('packages/client/ui-chat/tests/chat-view.client.spec.tsx', lambda text:
+         box_failure_chat_tests(chat_status(localized_product_text(text)), replace_exact))
     edit('packages/client/ui-chat/tests/running-status.client.spec.tsx', lambda text: chat_status(text)
          .replace("import { zh } from '../src/client/locale.ts'", """import { en, zh } from '../src/client/locale.ts'
 import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'""")
@@ -547,6 +549,7 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
     edit('packages/client/ui-settings-models/src/client/index.ts', lambda text: text
          .replace("if (!('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding'", "if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && !('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding'")
          .replace("  ctx.slots.inject('settings.onboarding', () => ctx.slots.register({", "  if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum') ctx.slots.inject('settings.onboarding', () => ctx.slots.register({"))
+    apply_box_failures(edit, publish, replace_exact, product_text)
     receipt = UPSTREAM / '.dsh-build/quantum-brand.json'
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_text(json.dumps(dict(name=NAME, appId=APP_ID, upstream=PIN,

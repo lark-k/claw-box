@@ -110,6 +110,7 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
   const [status, setStatus] = useState<BoxStatus>()
   const [activity, setActivity] = useState<BoxKey>()
   const [error, setError] = useState('')
+  const [errorBySearch, setErrorBySearch] = useState(false)
   const [setupIssue, setSetupIssue] = useState<{ code: keyof typeof wirelessSetupPrompts; settingsFailed?: boolean }>()
   const [password, setPassword] = useState('')
   const [wifiPassword, setWifiPassword] = useState('')
@@ -144,6 +145,7 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
     revision.current++
     setActivity(label)
     setError('')
+    setErrorBySearch(label === 'scanning')
     try {
       await action(signal)
     } catch (cause) {
@@ -290,6 +292,7 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
           {devices.map(item => <option key={item.address} value={item.address}>{item.name}</option>)}
         </select>
         <Button type="button" disabled={busy} onClick={() => { void scanWireless() }}>{t('scanAgain')}</Button>
+        {errorBySearch && error && <div className={css.searchError} role="alert">{error}</div>}
         <label htmlFor={`${fieldId}-ssid`}>{t('wifiSsid')}</label>
         <Input id={`${fieldId}-ssid`} value={ssid} readOnly />
         <label><input className={css.checkbox} type="checkbox" checked={wifiOpen} disabled={busy}
@@ -318,7 +321,7 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
     {connectingBox && <progress className={css.connectionProgress} max={3} value={step === 'models' ? 2 : 1}
       aria-label={t('connectionProgress')} aria-valuetext={t(activity)} />}
     {activity && !scanning && <div className={css.activity} role="status"><span aria-hidden="true" className={css.spinner} />{t(activity)}</div>}
-    {error && <div className={css.connectionError} role="alert">{error}</div>}
+    {error && !errorBySearch && <div className={css.connectionError} role="alert">{error}</div>}
     {setupIssue !== undefined && <Modal open title={t(wirelessSetupPrompts[setupIssue.code].title)} closeLabel={t('close')}
       description={t(wirelessSetupPrompts[setupIssue.code].description)} onClose={() => setSetupIssue(undefined)}
       footer={<>
