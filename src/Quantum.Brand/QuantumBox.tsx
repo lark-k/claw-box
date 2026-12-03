@@ -187,6 +187,8 @@ function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorPro
     if (signal.aborted) return
     const found = Array.isArray(nearby) ? nearby as Device[] : []
     setDevices(found)
+    // The companion lists boxes by signal strength.
+    setDevice(found.find(item => item.address === device)?.address ?? found[0]?.address ?? '')
     if (found.length === 0) setError(t('noBoxes'))
   })
 
@@ -246,6 +248,8 @@ function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorPro
   </div>
 
   const busy = activity !== undefined
+  const scanning = activity === 'scanning'
+  const connectingBox = activity === 'connecting' || activity === 'preparingModel'
   const connected = status?.connected === true
   const currentModelReady = connected && status.modelReady === true
   const canConnect = !busy && (mode === 'wired' ? !!password : !!device && !!ssid && (wifiOpen || !!wifiPassword))
@@ -290,7 +294,12 @@ function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorPro
         <Input id={`${fieldId}-password`} type="password" value={password} disabled={busy} autoComplete="off"
           onChange={event => setPassword(event.target.value)} />
       </> : <>
-        <label htmlFor={`${fieldId}-device`}>{t('selectBox')}</label>
+        <div className={css.boxPickerHeading}>
+          <label htmlFor={`${fieldId}-device`}>{t('selectBox')}</label>
+          {scanning && <span className={css.activity} role="status">
+            <span aria-hidden="true" className={css.spinner} />{t('scanning')}
+          </span>}
+        </div>
         <select id={`${fieldId}-device`} value={device} disabled={busy || devices.length === 0} onChange={event => setDevice(event.target.value)}>
           <option value="">{t('selectBox')}</option>
           {devices.map(item => <option key={item.address} value={item.address}>{item.name}</option>)}
@@ -302,8 +311,11 @@ function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorPro
           onChange={event => { setWifiOpen(event.target.checked); setWifiPassword('') }} /> {t('openWifi')}</label>
         {!wifiOpen && <>
           <label htmlFor={`${fieldId}-wifi`}>{t('wifiPassword')}</label>
-          <Input id={`${fieldId}-wifi`} type="password" value={wifiPassword} disabled={busy} autoComplete="off"
-            onChange={event => setWifiPassword(event.target.value)} />
+          <Input id={`${fieldId}-wifi`} type="password" value={wifiPassword}
+            data-wifi-scan-pending={scanning ? '' : undefined} disabled={busy && !scanning} readOnly={scanning}
+            aria-describedby={scanning ? `${fieldId}-wifi-wait` : undefined} autoComplete="off"
+            onChange={event => { if (!busy) setWifiPassword(event.target.value) }} />
+          {scanning && <p id={`${fieldId}-wifi-wait`} className={css.hint}>{t('wifiScanPending')}</p>}
         </>}
       </>}
       <div className={css.actions}>
@@ -318,7 +330,9 @@ function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorPro
     {step === 'models' && !busy && error && <div className={css.actions}>
       <Button type="button" variant="primary" onClick={() => { void run('preparingModel', 'prepareModelFailed', prepare) }}>{t('retry')}</Button>
     </div>}
-    {activity && <div className={css.activity} role="status"><span aria-hidden="true" className={css.spinner} />{t(activity)}</div>}
+    {connectingBox && <progress className={css.connectionProgress} max={3} value={step === 'models' ? 2 : 1}
+      aria-label={t('connectionProgress')} aria-valuetext={t(activity)} />}
+    {activity && !scanning && <div className={css.activity} role="status"><span aria-hidden="true" className={css.spinner} />{t(activity)}</div>}
     {error && <div className={css.connectionError} role="alert">{error}</div>}
     {setupIssue !== undefined && <Modal open title={t(wirelessSetupPrompts[setupIssue.code].title)} closeLabel={t('close')}
       description={t(wirelessSetupPrompts[setupIssue.code].description)} onClose={() => setSetupIssue(undefined)}

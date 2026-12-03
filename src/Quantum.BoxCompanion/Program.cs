@@ -19,6 +19,7 @@ while (await Console.In.ReadLineAsync() is string line)
         {
             "status" => Describe(box.GetStatus()),
             "models" => await box.ListModels(timeout.Token),
+            "verify-model" => await box.VerifyModel(Text(request, "model"), timeout.Token),
             "reconnect" => Describe(await box.Reconnect(timeout.Token)),
             "disconnect" => Disconnect(box),
             "discover" => (await BluetoothNetwork.Discover(timeout.Token)).Select(d => new { address = d.Address.ToString(), name = d.Name, signal = d.Signal }).ToArray(),

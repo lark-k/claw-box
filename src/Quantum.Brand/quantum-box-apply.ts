@@ -25,6 +25,8 @@ type BoxConnection = {
 const getBridge = () => (globalThis as { quantumBox?: NativeBridge }).quantumBox
 const pollInterval = 5000
 const automaticModel = 'quantum-auto'
+const boxProvider = 'quantum-box-device'
+const registrationDelays = [0, 250, 500, 1000, 2000, 3000]
 
 /** Compatibility ordering for boxes that still return individual upstream models. */
 function preferredBoxModel(ids: readonly string[]): string | undefined {
@@ -51,6 +53,7 @@ export function applyQuantumBox(ctx: Context): void {
   const form = ctx.configForms.get<BoxSettings>('ui-settings-account')
   let active: BoxConnection | undefined
   let modelReady = false
+  let setupVerificationPending = false
   let providerMayExist = true
   let reconnectEnabled = true
   let retryDelay = pollInterval
@@ -58,7 +61,6 @@ export function applyQuantumBox(ctx: Context): void {
   let pending = 0
   let queue = Promise.resolve()
   let lastModels = ''
-  let lastSelected: string | undefined
   let lastRefresh = 0
 
   const status = () => ({ connected: active !== undefined, modelReady, connectionMode: active?.connectionMode })
@@ -69,27 +71,66 @@ export function applyQuantumBox(ctx: Context): void {
     queue = result.then(() => {}, () => {})
     return result
   }
-  const removeModel = async () => {
+  const clearConnection = () => {
     active = undefined
     modelReady = false
     lastModels = ''
+  }
+  const readHostCatalog = async () => {
+    const reply = await ctx.remote.session.modelCatalog()
+    return reply.ok ? reply.value : undefined
+  }
+  const removeModel = async () => {
+    clearConnection()
     if (!providerMayExist) return
+    const catalog = await readHostCatalog()
+    if (catalog === undefined) throw new Error(t('removeModelFailed'))
+    if (catalog.default.provider === boxProvider) {
+      const selection = await ctx.remote.settings.mutate('agent-default-model', [
+        { op: 'unset', path: ['provider'] }, { op: 'unset', path: ['model'] }, { op: 'unset', path: ['reasoningEffort'] },
+      ], undefined)
+      if (!selection.ok) throw new Error(t('removeModelFailed'))
+    }
     const removed = await ctx.remote.settings.mutate('llm-pi-ai', [
-      { op: 'unset', path: ['providers', 'quantum-box-device'] },
+      { op: 'unset', path: ['providers', boxProvider] },
     ], undefined)
     if (!removed.ok) throw new Error(t('removeModelFailed'))
     const credential = await ctx.remote.credentials.unset('QUANTUM_BOX_DEVICE_API_KEY')
     if (!credential.ok) throw new Error(t('removeCredentialFailed'))
     providerMayExist = false
   }
-  const configureModels = async (bridge: NativeBridge, connection: BoxConnection, requireModel: boolean) => {
+  const waitForHostModel = async (id: string, selected = false) => {
+    for (const delay of registrationDelays) {
+      if (delay > 0) await new Promise(resolve => { setTimeout(resolve, delay) })
+      const catalog = await readHostCatalog().catch(() => undefined)
+      if (catalog?.groups.some(group => group.id === boxProvider && group.models.some(model => model.id === id)) &&
+          (!selected || catalog.default.provider === boxProvider && catalog.default.model === id)) return catalog
+    }
+    throw new Error(t(selected ? 'selectModelFailed' : 'boxModelRegistrationFailed'))
+  }
+  const liveTunnel = async (bridge: NativeBridge, connection: BoxConnection) => {
+    const live = await bridge.call({ op: 'status' })
+    return isConnected(live) && 'localPort' in live && live.localPort === connection.localPort
+  }
+  const configureModels = async (bridge: NativeBridge, connection: BoxConnection, verifyInference: boolean) => {
     lastRefresh = Date.now()
-    const value = await bridge.call({ op: 'models' })
+    let value = await bridge.call({ op: 'models' })
+    if (verifyInference) {
+      // A recently joined box can return its cached empty catalog while its upstreams start.
+      for (const delay of [1000, 3000, 6000, 10000]) {
+        if (!Array.isArray(value) || value.length > 0) break
+        await new Promise(resolve => { setTimeout(resolve, delay) })
+        value = await bridge.call({ op: 'models' })
+      }
+    }
     if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || id.length === 0 || id.length > 290))
       throw new Error(t('invalidModelList'))
     const ids = [...new Set(value as string[])].sort()
     const preferred = preferredBoxModel(ids)
-    if (requireModel && preferred === undefined) throw new Error(t('noModels'))
+    if (preferred === undefined) {
+      if (verifyInference) throw new Error(t('noModels'))
+      return false
+    }
     const signature = JSON.stringify([connection.localPort, connection.contextWindow, ids])
     if (lastModels === '') {
       providerMayExist = true
@@ -97,7 +138,7 @@ export function applyQuantumBox(ctx: Context): void {
       if (!credential.ok) throw new Error(t('saveModelCredentialFailed'))
     }
     if (signature !== lastModels) {
-      const provider = await ctx.remote.settings.mutate('llm-pi-ai', [{ op: 'set', path: ['providers', 'quantum-box-device'], value: {
+      const provider = await ctx.remote.settings.mutate('llm-pi-ai', [{ op: 'set', path: ['providers', boxProvider], value: {
         displayName: 'Quantum Box', apiKeyEnv: 'QUANTUM_BOX_DEVICE_API_KEY', api: 'openai-completions',
         baseURL: `http://127.0.0.1:${connection.localPort}/v1`,
         compat: { supportsDeveloperRole: false, maxTokensField: 'max_tokens', thinkingFormat: 'chat-template', chatTemplateKwargs: { enable_thinking: { $var: 'thinking.enabled' } } },
@@ -106,33 +147,38 @@ export function applyQuantumBox(ctx: Context): void {
       if (!provider.ok) throw new Error(t('configureModelFailed'))
       lastModels = signature
     }
-    if (preferred !== undefined && preferred !== lastSelected) {
+    const catalog = await waitForHostModel(preferred)
+    if (verifyInference && await bridge.call({ op: 'verify-model', model: preferred }) !== true)
+      throw new Error(t('prepareModelFailed'))
+    if (catalog.default.provider !== boxProvider || catalog.default.model !== preferred) {
       const selection = await ctx.remote.settings.mutate('agent-default-model', [
-        { op: 'set', path: ['provider'], value: 'quantum-box-device' }, { op: 'set', path: ['model'], value: preferred },
+        { op: 'set', path: ['provider'], value: boxProvider }, { op: 'set', path: ['model'], value: preferred },
         { op: 'unset', path: ['reasoningEffort'] },
       ], undefined)
       if (!selection.ok) throw new Error(t('selectModelFailed'))
-      lastSelected = preferred
     }
-    return preferred !== undefined
+    await waitForHostModel(preferred, true)
+    if (verifyInference && !await liveTunnel(bridge, connection)) throw new Error(t('connectionLost'))
+    return true
   }
   const connect = async (bridge: NativeBridge, request: Record<string, unknown>) => {
     const value = await bridge.call(request)
     if (!isConnected(value)) {
-      await removeModel()
+      clearConnection()
       if (typeof value !== 'object' || value === null || !('connected' in value) || value.connected !== false ||
           ('host' in value && typeof value.host === 'string')) throw new Error(t('connectionLost'))
-      if (request.op === 'reconnect') reconnectEnabled = false
+      if (request.op === 'reconnect') {
+        await removeModel()
+        reconnectEnabled = false
+      }
       return status()
     }
     if (active !== undefined) await removeModel()
     const connection = value as BoxConnection
     if (typeof connection.token !== 'string' || !Number.isInteger(connection.localPort) ||
         connection.localPort < 1 || connection.localPort > 65535) throw new Error(t('invalidModelInfo'))
-    if (request.op === 'reconnect') {
-      modelReady = await configureModels(bridge, connection, false)
-    }
     active = connection
+    if (request.op !== 'reconnect') setupVerificationPending = true
     reconnectEnabled = true
     retryDelay = pollInterval
     nextRetry = 0
@@ -145,15 +191,20 @@ export function applyQuantumBox(ctx: Context): void {
     if (request.op === 'discover' || request.op === 'current-wifi') return bridge.call(request)
     return serialize(async () => {
       if (request.op === 'prepare-models') {
-        if (active === undefined || !isConnected(await bridge.call({ op: 'status' }))) {
-          if (active !== undefined) await removeModel()
-          return status()
+        if (active === undefined || !await liveTunnel(bridge, active).catch(() => false)) {
+          clearConnection()
+          await connect(bridge, { op: 'reconnect' })
+          if (active === undefined) return status()
         }
+        setupVerificationPending = true
+        modelReady = false
         modelReady = await configureModels(bridge, active, true)
+        setupVerificationPending = false
         return status()
       }
       if (request.op === 'disconnect') {
         reconnectEnabled = false
+        setupVerificationPending = false
         try { await bridge.call(request) } finally { await removeModel() }
         return status()
       }
@@ -164,21 +215,23 @@ export function applyQuantumBox(ctx: Context): void {
   }
   const maintainConnection = async (bridge: NativeBridge) => {
     if (active !== undefined) {
-      const live = await bridge.call({ op: 'status' }).catch(() => undefined)
-      if (isConnected(live) && 'localPort' in live && live.localPort === active.localPort) {
-        if (lastModels !== '' && Date.now() - lastRefresh >= 30000)
-          modelReady = await configureModels(bridge, active, false)
+      if (await liveTunnel(bridge, active).catch(() => false)) {
+        if (!setupVerificationPending && Date.now() - lastRefresh >= (modelReady ? 30000 : pollInterval)) {
+          modelReady = await configureModels(bridge, active, false).catch(() => false)
+        }
         return
       }
-      await removeModel()
+      clearConnection()
     }
     if (Date.now() < nextRetry) return
     try {
       await connect(bridge, { op: 'reconnect' })
+      if (active !== undefined && !setupVerificationPending)
+        modelReady = await configureModels(bridge, active, false).catch(() => false)
     } catch {
       nextRetry = Date.now() + retryDelay
       retryDelay = Math.min(retryDelay * 2, 60000)
-      await removeModel()
+      clearConnection()
     }
   }
   const injected = (): BoxInjected => ({

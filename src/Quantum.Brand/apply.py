@@ -534,7 +534,7 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
         publish(account + destination, (Path(__file__).parent / source).read_bytes())
     edit(account + 'src/client/index.ts', lambda text: product_text(text)
          .replace("import type { TranscriptViewMode }", "import { applyQuantumBox } from './quantum-box-apply.ts'\nimport type { TranscriptViewMode }", 1)
-         .replace("export const inject = ['slots',", "export const inject = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? ['slots', 'locale', 'configForms', 'remote', 'remote.credentials', 'remote.settings'] : ['slots',", 1)
+         .replace("export const inject = ['slots',", "export const inject = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? ['slots', 'locale', 'configForms', 'remote', 'remote.credentials', 'remote.settings', 'remote.session'] : ['slots',", 1)
          .replace('export function apply(ctx: Context): void {', "export function apply(ctx: Context): void {\n  if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum') { applyQuantumBox(ctx); return }", 1))
     edit(account + 'src/index.ts', lambda text: text
          .replace("import z from '@deepseek-ai/schemastery'", "import z from '@deepseek-ai/schemastery'\nimport { BoxSettingsFields } from './box-settings.ts'")

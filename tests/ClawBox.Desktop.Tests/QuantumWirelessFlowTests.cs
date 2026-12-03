@@ -55,13 +55,62 @@ public sealed class QuantumWirelessFlowTests
     [Fact]
     public async Task A_missing_network_does_not_write_configuration()
     {
-        int writes = 0;
+        int scans = 0, writes = 0;
         await Assert.ThrowsAsync<CurrentWifiException>(() => QuantumBoxPairing.EnsureWifi(new("B", "", "open", "Yg=="),
             _ => Task.FromResult(new WirelessStatus(true, ["192.0.2.2"], "A", "YQ==")),
-            _ => Task.FromResult(Array.Empty<WirelessNetwork>()),
-            (_, _, _) => { writes++; return Task.CompletedTask; }, CancellationToken.None));
+            _ => { scans++; return Task.FromResult(Array.Empty<WirelessNetwork>()); },
+            (_, _, _) => { writes++; return Task.CompletedTask; }, CancellationToken.None, (_, _) => Task.CompletedTask));
+        Assert.Equal(3, scans);
         Assert.Equal(0, writes);
     }
+
+    [Fact]
+    public async Task A_late_scan_and_delayed_address_converge_in_one_attempt_without_repeating_configuration()
+    {
+        WirelessStatus previous = new(true, ["192.0.2.2"], "Network A", "YQ==");
+        WirelessStatus acquiring = new(true, [], "Network B", "Yg==");
+        WirelessStatus ready = new(true, ["198.51.100.7"], "Network B", "Yg==");
+        WirelessNetwork b = new("Network B", "Yg==", 80, true);
+        int scans = 0, reads = 0, writes = 0;
+        WirelessStatus result = await QuantumBoxPairing.EnsureWifi(new("Network B", "password", "wpa-psk", "Yg=="),
+            _ => Task.FromResult(++reads == 1 ? previous : reads == 2 ? acquiring : ready),
+            _ => Task.FromResult(++scans == 1 ? [] : new[] { b }),
+            (_, _, _) => { writes++; return Task.CompletedTask; }, CancellationToken.None, (_, _) => Task.CompletedTask);
+        Assert.Same(ready, result);
+        Assert.Equal(2, scans);
+        Assert.Equal(3, reads);
+        Assert.Equal(1, writes);
+    }
+
+    [Fact]
+    public async Task Bluetooth_discovery_recovers_a_transient_link_error_before_pairing()
+    {
+        int reads = 0;
+        string result = await QuantumBoxPairing.RetryDiscovery<string>(_ =>
+        {
+            if (++reads < 3) throw new WirelessException("bluetooth_connection");
+            return Task.FromResult("ready");
+        }, CancellationToken.None, (_, _) => Task.CompletedTask);
+        Assert.Equal("ready", result);
+        Assert.Equal(3, reads);
+    }
+
+    [Fact]
+    public async Task Bluetooth_off_is_reported_without_waiting_or_retrying()
+    {
+        var error = await Assert.ThrowsAsync<WirelessException>(() =>
+            QuantumBoxPairing.RetryDiscovery<string>(_ => throw new WirelessException("bluetooth_off"),
+                CancellationToken.None, (_, _) => throw new InvalidOperationException("must not wait")));
+        Assert.Equal("bluetooth_off", error.Code);
+    }
+
+    [Theory]
+    [InlineData("data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", true)]
+    [InlineData("data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n", false)]
+    [InlineData("data: {\"error\":{\"code\":\"model_unavailable\"}}\n\ndata: [DONE]\n\n", false)]
+    [InlineData("data: [DONE]\n\n", false)]
+    public void A_model_probe_requires_a_complete_successful_stream(string stream, bool expected)
+        => Assert.Equal(expected, QuantumBoxConnection.HasCompletedModelProbe(stream));
 
     [Fact]
     public async Task Failed_wifi_configuration_is_not_replayed()

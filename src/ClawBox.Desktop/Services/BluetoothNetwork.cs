@@ -168,9 +168,14 @@ public sealed class WirelessSession(IWirelessLink link, WirelessProtocol protoco
     private bool failed;
     public string Identity => protocol.Identity;
     public string HostKey => protocol.HostKey;
-    public async Task Authenticate(CancellationToken cancellation)
+    public async Task Authenticate(CancellationToken cancellation, Action? peerVerified = null)
     {
-        try { _ = protocol.Decrypt(await link.Exchange(protocol.Accept(await link.Exchange(protocol.Hello, cancellation)), cancellation)); }
+        try
+        {
+            JsonElement proof = protocol.Accept(await link.Exchange(protocol.Hello, cancellation));
+            peerVerified?.Invoke();
+            _ = protocol.Decrypt(await link.Exchange(proof, cancellation));
+        }
         catch { failed = true; Dispose(); throw; }
     }
     public async Task<JsonElement> Send<T>(T value, CancellationToken cancellation)
