@@ -78,7 +78,7 @@ it.skipIf(process.platform !== 'win32').each(['verified', 'corrupt', 'missing', 
         userDataPath: directory, baseCachePath: directory,
         whenReady: async () => {}, relaunch() {}, quit() {}, onQuit() {},
       })
-      const executor = new ElectronHttpExecutor(null)
+      const executor = new ElectronHttpExecutor()
       Reflect.set(executor, 'createRequest', (options: RequestOptions, callback: (response: IncomingMessage) => void) => request(options, callback))
       Reflect.set(updater, 'httpExecutor', executor)
       updater.autoDownload = false
