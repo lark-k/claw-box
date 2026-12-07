@@ -170,6 +170,23 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_artifact(io.BytesIO(data), io.BytesIO(), artifact)
 
+    def test_upload_confirmation_uses_cnb_media_types_without_a_body(self):
+        confirmation = f"{publishing.API}/42/asset-upload-confirmation/upload-id/package"
+        prepared = {"upload_url": "https://example.test/upload", "verify_url": confirmation}
+        with tempfile.TemporaryDirectory() as work:
+            package = Path(work) / "package"
+            package.write_bytes(b"package")
+            with (patch.dict(publishing.os.environ, {"QUANTUM_CNB_RELEASE_TOKEN": "test-token"}),
+                  patch.object(publishing, "api", return_value=prepared),
+                  patch.object(publishing, "send") as send):
+                publishing.upload("/42", package)
+        self.assertEqual(send.call_count, 2)
+        send.assert_called_with(confirmation, "POST", headers={
+            "Authorization": "Bearer test-token",
+            "Accept": "application/vnd.cnb.api+json",
+            "Content-Type": "application/json",
+        })
+
     def test_pilot_retry_reuses_uploaded_artifacts_and_publishes_feed_last(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

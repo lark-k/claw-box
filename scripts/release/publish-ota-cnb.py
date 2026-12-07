@@ -77,7 +77,12 @@ def upload(release, path, overwrite=False):
     target = urlsplit(https_url(confirm))
     if target.netloc != allowed.netloc or not target.path.startswith(allowed.path):
         raise ValueError("Unexpected CNB upload confirmation endpoint")
-    with send(confirm, "POST", b"", {"Authorization": f"Bearer {os.environ['QUANTUM_CNB_RELEASE_TOKEN']}"}):
+    headers = {
+        "Authorization": f"Bearer {os.environ['QUANTUM_CNB_RELEASE_TOKEN']}",
+        "Accept": "application/vnd.cnb.api+json",
+        "Content-Type": "application/json",
+    }
+    with send(confirm, "POST", headers=headers):
         pass
 
 
