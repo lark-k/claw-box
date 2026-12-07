@@ -163,9 +163,9 @@ To verify a saved manifest and its public attachments, use `--manifest <path-to-
 
 ### Verify a Windows installer before manual installation
 
-First-time installation, legacy migration, and manual recovery require this check before running the installer. In-app OTA performs the check automatically. The Windows installer does not enforce it.
+Release or operations staff verify the Windows installer against the signed manifest before sharing its download link. This applies to first-time installation, legacy migration, and manual recovery. In-app OTA performs verification automatically.
 
-In PowerShell from the source checkout, reuse `$feed` and `$verifyArgs` set above. Use the exact installer filename from the versioned release attachment. For recovery after the channel advances, skip the manifest download and set `$manifestPath` to the matching, unexpired signed manifest retained by the operator. The command selects `windows-x64/installer` and prints `Verified windows-x64/installer` before launching. Windows may warn about or block the unsigned installer.
+In PowerShell from the source checkout, reuse `$feed` and `$verifyArgs` from the feed verification section. For a stable installation, set them to the stable manifest URL, channel, version, and sequence before running the commands. Use the exact installer filename from the versioned release attachment. For recovery after the channel advances, skip the manifest download and set `$manifestPath` to the matching, unexpired signed manifest retained by the operator. The command selects `windows-x64/installer`. Once it prints `Verified windows-x64/installer`, share the official download link for that version.
 
 ```powershell
 # Create an isolated temporary folder for this installation’s downloads.
@@ -186,16 +186,29 @@ curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir 
 if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows installer' }
 # Verify the manifest signature and compare the local installer with its signed size and hash.
 python -B scripts/release/verify-ota-release.py --manifest $manifestPath --installer $installer @verifyArgs
-# Block installer launch if verification fails.
-if ($LASTEXITCODE -ne 0) { throw 'Do not run the installer: OTA verification failed' }
-# Launch the verified installer and wait for it to exit before pairing.
-Start-Process -FilePath $installer -Wait
+# Stop if verification fails so users only receive verified installers.
+if ($LASTEXITCODE -ne 0) { throw 'OTA installer verification failed' }
 ```
 
 ## Install on a fresh PC and box
 
-1. **Choose a channel and release.** Use a qualified stable release for regular use or a pilot release on test devices. Obtain the signed manifest, matching box bundle and Windows installer, the trusted OTA public key, and a private model gateway configuration.
-2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux feed verification variables above. Use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts both services. The status command should print `active` twice.
+1. **Prepare the stable release for installation.** Use the same release on the new PC and box after it passes pilot qualification and is published to the stable channel. Get the release version and stable sequence from the release operator, obtain the trusted OTA public key separately, and get the private model gateway configuration from the box operator. If the stable feed uses object storage, replace the CNB URL below with the deployed stable HTTPS manifest URL. For a pilot box, use the corresponding pilot feed URL, channel, release version, and sequence.
+
+   On the box, set the parameters in a Linux shell and use the same terminal for step 2.
+
+   ```sh
+   # Set the stable manifest URL for initial installation and future box updates.
+   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
+   # Configure the box for stable and require the manifest to declare that channel.
+   channel='stable'
+   # Set the expected release and stable sequence to check against the manifest.
+   release_version='<release-version>'
+   sequence='<stable-sequence>'
+   # Point to the independently obtained public key to verify the manifest signature.
+   public_key='/path/to/clawbox-release-key.pem'
+   ```
+
+2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux variables set in step 1. Use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts both services. The status command should print `active` twice.
 
    ```sh
    # Stop on an error so a failed download or check blocks provisioning.
@@ -230,8 +243,8 @@ Start-Process -FilePath $installer -Wait
    sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -b --no-pager -n 80
    ```
 
-3. **Install on Windows.** Follow the [manual installer verification procedure](#verify-a-windows-installer-before-manual-installation), then run it. In Quantum Harness, open **More → Connect box**. Pair over Ethernet or Bluetooth, complete Wi-Fi setup if needed, then check model discovery and a streaming chat.
-4. **Use OTA for later releases.** While connected to the box, open **More → Connect box → Application updates**, select **Check for updates**, and then **Install update** if an eligible release is offered. Keep the desktop open to follow progress.
+3. **Install on Windows.** Open the official download link shared by release or operations staff. Download the Windows `.exe` that matches the box release and double-click it to install.
+4. **Connect the box and use OTA.** After installation, open **More → Connect box** in Quantum Harness. Pair over Ethernet or Bluetooth, complete Wi-Fi setup if needed, then check model discovery and a streaming chat. For later updates, open **More → Connect box → Application updates**, select **Check for updates**, and then **Install update** if an eligible release is offered. Keep the desktop open to follow progress.
 
 ## Move an existing installation onto OTA
 
@@ -239,14 +252,14 @@ A legacy installation needs a one-time manual cutover. The current box bootstrap
 
 1. **Back up the old setup.** Keep a restorable image of the legacy box and a secure backup of its gateway configuration, SSH identity, pairing records, and network settings. Back up Windows application data and workspaces before replacing the desktop app. Treat those backups as recovery material. The current bootstrap does not import legacy state.
 2. **Provision a clean box image.** Use a replacement box or reimage the existing box after saving the recovery image. Apply the same one-time bootstrap described above. Supply the required gateway configuration through `--gateway-config`, then plan to pair the PCs again. The old box scripts and OTA bootstrap manage different layouts.
-3. **Install the matching Windows installer manually.** For an existing Quantum Harness Next installation with the same installer identity, use the package’s over-install path after verifying it against the signed manifest and closing the app. Keep the backups until you have verified the result. The older WPF desktop uses a separate installation identity and has no automatic data migration to Quantum Harness Next. See [Windows installation and upgrade notes](../../docs/development/harness-next.md).
+3. **Install the matching Windows installer manually.** For an existing Quantum Harness Next installation with the same installer identity, close the app and install over it using the installer verified and provided by release or operations staff. Keep the backups until you have verified the result. The older WPF desktop uses a separate installation identity and has no automatic data migration to Quantum Harness Next. See [Windows installation and upgrade notes](../../docs/development/harness-next.md).
 4. **Pair and validate.** Connect each PC to the provisioned box and confirm both use the same release ID. Verify model discovery and a streaming chat before relying on in-app updates for subsequent releases.
 
 ## What happens during an update
 
 An in-app update begins from a paired PC with a live connection to the box. When both devices need an update, Windows downloads and verifies its installer first. The box then stages and installs its bundle, checks its services, and rolls back if activation fails. Windows installs only after the box reports success and is healthy on the target release. If either device is ahead of the channel, the app stops and shows the installed and offered release IDs.
 
-Other paired PCs may temporarily lose access because normal use requires matching releases. If a PC cannot connect and read the box version, get that version from the initiating PC or the operator and verify its matching Windows installer against the signed manifest and run it manually. For rollback and operator recovery, see the [pilot qualification and failure checks](#qualify-the-pilot-and-inspect-failures) and [OTA policy](README.md).
+Other paired PCs may temporarily lose access because normal use requires matching releases. If a PC cannot connect and read the box version, ask the operator for the official download link matching the box’s current release. Download the installer and double-click it to install. For rollback and operator recovery, see the [pilot qualification and failure checks](#qualify-the-pilot-and-inspect-failures) and [OTA policy](README.md).
 
 ### Qualify the pilot and inspect failures
 

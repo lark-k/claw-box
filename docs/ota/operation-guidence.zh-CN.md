@@ -165,9 +165,9 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 ### 手动安装前验证 Windows 安装包
 
-首次安装、旧版迁移和手动恢复都要求在运行安装包前完成验证。应用内 OTA 自动验证。Windows 安装程序本身不会强制执行这一步。
+发布或运维人员应在向用户提供下载链接前，用签名清单验证对应的 Windows 安装包。这适用于首次安装、旧版迁移和手动恢复。应用内 OTA 自动验证。
 
-在 PowerShell 中从源码检出目录运行，沿用前面设置的 `$feed` 和 `$verifyArgs`。从版本化发布附件取得安装包的准确文件名。如果渠道已更新到其他版本，跳过下载清单的命令，将 `$manifestPath` 指向运维人员留存的对应签名清单。清单须仍在有效期内。命令选择 `windows-x64/installer` 条目，显示 `Verified windows-x64/installer` 后才启动安装包。Windows 可能对未签名的安装包显示警告或阻止运行。
+在 PowerShell 中从源码检出目录运行，沿用「验证更新源」中的 `$feed` 和 `$verifyArgs`。为正式安装验证时，先将这两个变量改为稳定清单地址、稳定渠道、对应版本和序号。从版本化发布附件取得安装包的准确文件名。如果渠道已更新到其他版本，跳过下载清单的命令，将 `$manifestPath` 指向运维人员留存的对应签名清单。清单须仍在有效期内。命令选择 `windows-x64/installer` 条目。看到 `Verified windows-x64/installer` 后，即可向用户提供该版本的官方安装包下载链接。
 
 ```powershell
 # 为本次安装创建独立的临时下载目录。
@@ -188,16 +188,29 @@ curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir 
 if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows installer' }
 # 验证清单签名，再按清单核对本地安装包的大小和摘要。
 python -B scripts/release/verify-ota-release.py --manifest $manifestPath --installer $installer @verifyArgs
-# 校验失败时停止，避免启动未通过验证的安装包。
-if ($LASTEXITCODE -ne 0) { throw 'Do not run the installer: OTA verification failed' }
-# 运行已验证的安装包，等待安装结束后再配对。
-Start-Process -FilePath $installer -Wait
+# 校验失败时停止，避免向用户提供未通过验证的安装包。
+if ($LASTEXITCODE -ne 0) { throw 'OTA installer verification failed' }
 ```
 
 ## 在新电脑和盒子上安装
 
-1. **选择渠道和版本。** 常规使用选择已验收的稳定版本，测试设备可使用试点版本。准备签名清单、配套盒子应用包和 Windows 安装包、可信 OTA 验签公钥，以及私有模型网关配置。
-2. **对盒子执行一次初始配置。** 使用受支持的干净 RK3568 镜像并校准时间。镜像需包含 RK3568 驱动、支持 D-Bus、GLib 和 cryptography 的 Python、支持回环端口转发的 OpenSSH，以及 NetworkManager、BlueZ 和 Avahi。从盒子的源码检出目录运行，沿用前面 Linux 验证命令的变量，并使用运维人员准备的私有网关配置。初始配置脚本按签名清单验证下载的应用包并启动两个服务。状态命令应输出两行 `active`。
+1. **准备正式安装的稳定版本。** 新电脑和盒子使用已通过试点验收并发布到稳定渠道的同一版本。从发布人员处确认版本号和稳定渠道的发布序号，并通过独立的可信渠道取得 OTA 验签公钥。向运维人员取得盒子使用的私有模型网关配置。若稳定更新源使用对象存储，请将下方的 CNB 地址替换为实际的稳定清单 HTTPS 地址。配置试点盒子时，填写对应的试点更新地址、渠道、版本和序号。
+
+   在盒子上用 Linux shell 设置第 2 步所需的参数，并在同一个终端继续执行。
+
+   ```sh
+   # 指定稳定渠道的签名清单地址，供首次安装和后续盒子 OTA 使用。
+   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
+   # 将盒子配置到稳定渠道，并要求清单标明同一渠道。
+   channel='stable'
+   # 填写预期版本和稳定渠道序号，以便核对清单。
+   release_version='<release-version>'
+   sequence='<stable-sequence>'
+   # 指定独立获取的可信公钥，用于验证清单签名。
+   public_key='/path/to/clawbox-release-key.pem'
+   ```
+
+2. **对盒子执行一次初始配置。** 使用受支持的干净 RK3568 镜像并校准时间。镜像需包含 RK3568 驱动、支持 D-Bus、GLib 和 cryptography 的 Python、支持回环端口转发的 OpenSSH，以及 NetworkManager、BlueZ 和 Avahi。从盒子的源码检出目录运行，沿用第 1 步设置的 Linux 变量，并使用运维人员准备的私有网关配置。初始配置脚本按签名清单验证下载的应用包并启动两个服务。状态命令应输出两行 `active`。
 
    ```sh
    # 任一命令出错即停止，避免下载或校验失败后继续配置。
@@ -232,8 +245,8 @@ Start-Process -FilePath $installer -Wait
    sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -b --no-pager -n 80
    ```
 
-3. **在 Windows 上安装。** 按[手动安装包验证流程](#手动安装前验证-windows-安装包)验证同一发布版本的安装包，再运行安装包。在 Quantum Harness 中打开 **更多 → 连接盒子**。通过以太网或蓝牙配对，按需完成 Wi-Fi 配置，然后检查模型发现和流式对话。
-4. **后续版本使用 OTA。** 连接盒子后，打开 **更多 → 连接盒子 → 应用更新**，选择 **检查更新**。如果有符合条件的版本，再选择 **安装更新**。保持桌面应用打开以查看进度。
+3. **在 Windows 上安装。** 打开发布或运维人员提供的官方下载链接，下载与盒子版本一致的 Windows `.exe` 安装包，双击运行。
+4. **连接盒子并使用 OTA。** 安装完成后，在 Quantum Harness 中打开 **更多 → 连接盒子**，通过以太网或蓝牙配对，按需完成 Wi-Fi 配置，然后检查模型发现和流式对话。后续升级时，打开 **更多 → 连接盒子 → 应用更新**，选择 **检查更新**。如果有符合条件的版本，再选择 **安装更新**。保持桌面应用打开以查看进度。
 
 ## 将现有安装切换到 OTA
 
@@ -241,14 +254,14 @@ Start-Process -FilePath $installer -Wait
 
 1. **备份旧环境。** 保留可用于恢复的旧盒子镜像，并安全备份网关配置、SSH 身份、配对记录和网络设置。替换桌面应用之前，备份 Windows 应用数据和工作区。将这些备份用于恢复。当前初始配置脚本不会导入旧状态。
 2. **配置干净的盒子镜像。** 使用替代盒子，或在保存恢复镜像后重新刷写现有盒子。按上文执行相同的一次性初始配置，通过 `--gateway-config` 提供所需的网关配置，并准备重新配对电脑。旧盒子脚本和 OTA 初始配置脚本管理不同的文件目录结构。
-3. **手动安装匹配的 Windows 安装包。** 如果已安装的 Quantum Harness Next 与安装包使用同一安装标识，请按签名清单验证安装包，再退出应用后执行覆盖安装。验证通过前保留备份。较早的 WPF 桌面端使用独立的安装标识，应用数据不会自动迁移到 Quantum Harness Next。[Windows 安装和更新说明](../development/harness-next.md)
+3. **手动安装匹配的 Windows 安装包。** 如果已安装的 Quantum Harness Next 与安装包使用同一安装标识，请使用发布或运维人员已验证并提供的安装包。退出应用后执行覆盖安装。验证通过前保留备份。较早的 WPF 桌面端使用独立的安装标识，应用数据不会自动迁移到 Quantum Harness Next。[Windows 安装和更新说明](../development/harness-next.md)
 4. **配对并验证。** 将每台电脑连接到已配置的盒子，确认两端使用相同的发布版本号。在后续版本使用应用内更新前，验证模型发现和流式对话。
 
 ## 更新时会发生什么
 
 应用内更新由已配对且与盒子保持连接的电脑发起。两端都需要更新时，Windows 先下载并验证安装包。随后，盒子准备并安装应用包，检查服务状态，启用失败时执行回滚。盒子报告更新成功且目标版本运行正常后，Windows 才会安装更新。如果任一端的版本高于渠道提供的版本，应用将停止更新并显示已安装版本和可用版本。
 
-正常使用要求两端版本一致，因此其他已配对电脑可能暂时失去访问权限。如果某台电脑无法连接盒子并读取其版本号，请向发起更新的电脑或运维人员确认版本，按签名清单验证对应的 Windows 安装包后手动运行。回滚和运维恢复流程见[试点验收和故障检查](#试点验收和故障检查)和[OTA 更新策略](README.zh-CN.md)。
+正常使用要求两端版本一致，因此其他已配对电脑可能暂时失去访问权限。如果某台电脑无法连接盒子并读取其版本号，请向运维人员确认盒子的当前版本，并获取对应版本的官方下载链接。下载安装包后双击运行。回滚和运维恢复流程见[试点验收和故障检查](#试点验收和故障检查)和[OTA 更新策略](README.zh-CN.md)。
 
 ### 试点验收和故障检查
 

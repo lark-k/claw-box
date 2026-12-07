@@ -147,7 +147,7 @@ Format 2 uses a flat artifact list. Each entry identifies its intended platform 
 
 Each OTA control request also carries one signature from the paired PC over a fresh challenge, the operation, and the target release when applicable. The box verifies it with the recorded pairing public key. This signature authorizes the request. The SSH handshake separately authenticates the connection.
 
-In-app updates verify the release automatically. For first-time installation or manual recovery, the operator or user must perform the [manual installer verification](operation-guidence.md#verify-a-windows-installer-before-manual-installation) before running the `.exe`. The installer does not enforce that step. Windows may warn about or block the unsigned installer under local policy.
+In-app updates verify the release automatically. For first-time installation, legacy migration, or manual recovery, release or operations staff [verify the installer](operation-guidence.md#verify-a-windows-installer-before-manual-installation) before sharing the official download link. Users download and double-click the installer. Windows may warn about or block the unsigned installer under local policy.
 
 ### Windows differential downloads
 
@@ -171,7 +171,7 @@ The desktop downloads the new blockmap from the URL in the signed manifest and c
 
 - **On the box**, verify that both services start, BLE advertising is active, the network service is healthy, and the local gateway responds independently of upstream model availability. Preserve existing pairing and Wi-Fi settings. The initiating desktop verifies it can reconnect using its existing pairing.
 - **On rollback**, restore the previous known-good box release if activation checks fail. State migrations must preserve that release's ability to run. If the desktop has already moved to a newer release when a box rollback occurs, show **Update required** and use the same connected update procedure to recover when an eligible release is available.
-- **If the Windows app cannot connect to the box and read its version**, the user must update the app manually. This can happen if a new PC cannot pair or if a previously paired PC cannot reconnect after the box updates due to version incompatibility. Get the box's current version from the PC that started the update or from the operator. Download the Windows installer for that version from CNB, verify it against the signed manifest, and run it, then reopen the app and connect to the box.
+- **If the Windows app cannot connect to the box and read its version**, the user must update the app manually. This can happen if a new PC cannot pair or if a previously paired PC cannot reconnect after the box updates due to version incompatibility. Ask the operator for the official download link matching the box’s current release. Download and double-click the installer, then reopen the app and connect to the box.
 - **Before promotion**, test BLE discovery and pairing from a fresh PC, Wi-Fi provisioning, model discovery, and a streaming chat with matching releases on real hardware. Also test mismatch handling with two paired PCs, box-only and desktop-only updates, a coordinated update, interrupted connectivity, a failed service restart with rollback, and a feed that offers a release older than an installed component.
 
 ## TODO
