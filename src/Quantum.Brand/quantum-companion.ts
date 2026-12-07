@@ -11,7 +11,7 @@ export class QuantumCompanion {
   private next = 0
   private pending = new Map<string, Pending>()
 
-  constructor(private readonly otaRelease?: string) {}
+  constructor(private readonly otaRelease?: string, private readonly diagnostic?: (message: unknown) => void) {}
 
   async call(value: unknown): Promise<unknown> {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Invalid box request')
@@ -58,8 +58,22 @@ export class QuantumCompanion {
         else entry.reject(new Error('error' in message && typeof message.error === 'string' ? message.error.slice(0, 256) : 'Box connection failed'))
       } catch { this.dispose() }
     })
-    // The child is designed not to write credentials or diagnostics to stderr; discard it regardless.
-    child.stderr.resume()
+    let diagnosticLine = ''
+    let oversized = false
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      let start = 0
+      for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
+        if (!oversized && diagnosticLine.length + end - start <= 1024) {
+          try { this.diagnostic?.(JSON.parse(diagnosticLine + chunk.slice(start, end))) } catch { /* Ignore invalid records. */ }
+        }
+        start = end + 1
+        diagnosticLine = ''
+        oversized = false
+      }
+      if (!oversized && diagnosticLine.length + chunk.length - start <= 1024) diagnosticLine += chunk.slice(start)
+      else oversized = true
+    })
     const ended = () => {
       if (this.child !== child) return
       this.child = undefined

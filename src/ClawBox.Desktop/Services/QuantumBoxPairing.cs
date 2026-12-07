@@ -6,13 +6,14 @@ using System.Text.Json.Serialization;
 namespace ClawBox.Desktop.Services;
 
 /// <summary>Credentials returned over an authenticated BLE session; never log or expose the token in UI.</summary>
-public sealed class QuantumBoxPairingResult(string fingerprint, string hostKey, string[] addresses, string model, string gatewayToken, int? contextWindow)
+public sealed class QuantumBoxPairingResult(string fingerprint, string hostKey, string[] addresses, string model, string gatewayToken, int? contextWindow, Guid? pairingId = null)
 {
     public string Fingerprint { get; } = fingerprint;
     public string HostKey { get; } = hostKey;
     public string[] Addresses { get; } = addresses;
     public string Model { get; } = model;
     public int? ContextWindow { get; } = contextWindow;
+    public Guid? PairingId { get; } = pairingId;
     [JsonIgnore] public string GatewayToken { get; } = gatewayToken;
 }
 
@@ -72,7 +73,9 @@ public static class QuantumBoxPairing
                     model.GetProperty("port").GetInt32() != 18792) throw new WirelessException("model_setup_failed");
                 int? context = model.TryGetProperty("contextWindow", out JsonElement size) ? size.GetInt32() : null;
                 if (context is not null && (context < 1 || context > 10485760)) throw new WirelessException("model_setup_failed");
-                return new(session.Identity, session.HostKey, status.Addresses, name, token, context);
+                Guid? pairingId = model.TryGetProperty("pairingId", out JsonElement pairing) && pairing.ValueKind == JsonValueKind.String &&
+                    pairing.TryGetGuid(out Guid id) ? id : null;
+                return new(session.Identity, session.HostKey, status.Addresses, name, token, context, pairingId);
             }
         }
     }

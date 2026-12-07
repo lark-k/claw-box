@@ -1,0 +1,23 @@
+[Unit]
+Description=Quantum Box diagnostics uploader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -B /usr/local/lib/quantum-diagnostics/diagnostics_uploader.py
+LoadCredential=diagnostics-token:/etc/quantum-diagnostics/token
+RuntimeDirectory=quantum-diagnostics
+RuntimeDirectoryMode=0700
+StateDirectory=quantum-diagnostics
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

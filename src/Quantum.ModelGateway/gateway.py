@@ -14,6 +14,15 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+try:
+    from diagnostic_events import emit, identifier
+except ImportError:  # Standalone gateway distributions can omit the diagnostics producer.
+    def emit(*_args):
+        pass
+
+    def identifier(_value):
+        return None
+
 
 AUTO_MODEL = 'quantum-auto'
 MODEL_REJECTIONS = {404, 410, 429, 503}
@@ -154,7 +163,9 @@ class Handler(BaseHTTPRequestHandler):
         self.relay()
 
     def relay(self):
-        if self.headers.get('Origin') or not authorized(self.server.config, self.headers.get('Authorization', '')):
+        accepted, self.pairing_id = client_identity(self.server.config, self.headers.get('Authorization', ''))
+        self.operation_id = identifier(self.headers.get('X-Quantum-Operation-Id'))
+        if self.headers.get('Origin') or not accepted:
             self.error(401, 'unauthorized')
             return
         if self.server.release is not None:
@@ -230,12 +241,14 @@ class Handler(BaseHTTPRequestHandler):
         _, endpoint, credential = entry
         upstream = self.server.connection(endpoint, 5 if automatic else 300)
         started = False
+        ids = (self.pairing_id, self.operation_id)
         try:
             if automatic:
                 try:
                     upstream.connect()
                     upstream.sock.settimeout(300)
                 except (OSError, http.client.HTTPException):
+                    emit('box.gateway.upstream_failed', *ids)
                     return False
             # The target and headers come from the selected catalog entry.
             upstream.request(self.command, self.path, body=body, headers={
@@ -244,6 +257,7 @@ class Handler(BaseHTTPRequestHandler):
             })
             response = upstream.getresponse()
             if response.status != 200:
+                emit('box.gateway.upstream_failed', *ids)
                 if automatic and response.status in MODEL_REJECTIONS:
                     return False
                 # Do not expose upstream diagnostics that could contain secrets.
@@ -255,11 +269,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             started = True
+            if self.command == 'POST':
+                emit('box.gateway.upstream_selected', *ids)
             self.close_connection = True
             while chunk := response.read1(65536):
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except (OSError, http.client.HTTPException, socket.timeout):
+            emit('box.gateway.stream_failed', *ids)
             if not started:
                 self.error(502, 'model_service_unavailable')
             # After headers, close the stream without synthesizing a success/DONE.
@@ -269,23 +286,35 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def authorized(config, header):
+    return client_identity(config, header)[0]
+
+
+def client_identity(config, header):
     candidate = header.encode()
     if hmac.compare_digest(candidate, ('Bearer ' + config['token']).encode()):
-        return True
+        return True, None
     path = config.get('clientTokensFile')
     if not path:
-        return False
+        return False, None
     try:
         source = Path(path)
         if source.is_symlink() or source.stat().st_size > 256 * 1024:
-            return False
+            return False, None
         clients = json.loads(source.read_text(encoding='utf-8'))
         if not isinstance(clients, dict) or len(clients) > 1000:
-            return False
-        return any(isinstance(value, str) and 32 <= len(value) <= 128 and
-                   hmac.compare_digest(candidate, ('Bearer ' + value).encode()) for value in clients.values())
+            return False, None
+        for key, value in clients.items():
+            if isinstance(value, str) and 32 <= len(value) <= 128 and hmac.compare_digest(candidate, ('Bearer ' + value).encode()):
+                pairing = None
+                if re.fullmatch(r'[0-9a-f]{64}', key):
+                    try:
+                        pairing = identifier(source.with_name('pairing-' + key).read_text(encoding='ascii'))
+                    except (OSError, ValueError):
+                        pass
+                return True, pairing
     except (OSError, ValueError, TypeError):
-        return False
+        pass
+    return False, None
 
 
 def connect_interfaces(address, interfaces, timeout):
@@ -323,6 +352,7 @@ def main():
         # then waits for existing requests while the service stop deadline applies.
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
         print(f'Quantum model gateway listening on 127.0.0.1:{server.server_port}', flush=True)
+        emit('box.gateway.started')
         try:
             server.serve_forever()
         except KeyboardInterrupt:

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.Json;
 using ClawBox.Desktop.Services;
 
@@ -7,6 +8,7 @@ while (await Console.In.ReadLineAsync() is string line)
 {
     if (line.Length > 32768) break;
     string? id = null;
+    string? operation = null;
     try
     {
         using JsonDocument message = JsonDocument.Parse(line);
@@ -14,6 +16,7 @@ while (await Console.In.ReadLineAsync() is string line)
         id = request.GetProperty("id").GetString();
         if (id is null || id.Length is < 1 or > 64) throw new ArgumentException();
         string op = request.GetProperty("op").GetString() ?? "";
+        operation = op;
         using CancellationTokenSource timeout = new(TimeSpan.FromMinutes(3));
         object result = op switch
         {
@@ -32,6 +35,7 @@ while (await Console.In.ReadLineAsync() is string line)
             _ => throw new ArgumentException("不支持该连接操作。"),
         };
         await Console.Out.WriteLineAsync(JsonSerializer.Serialize(new { id, ok = true, result }));
+        Diagnostic(operation, "ok", box.GetStatus().PairingId);
     }
     catch (Exception error) when (error is not OutOfMemoryException)
     {
@@ -49,7 +53,15 @@ while (await Console.In.ReadLineAsync() is string line)
             _ => "连接未完成，请检查盒子、密码和网络后重试。",
         };
         await Console.Out.WriteLineAsync(JsonSerializer.Serialize(new { id, ok = false, error = message }));
+        Diagnostic(operation, error is OperationCanceledException ? "timeout" : "failed", box.GetStatus().PairingId);
     }
+}
+
+static void Diagnostic(string? operation, string outcome, Guid? pairingId)
+{
+    if (operation is not ("discover" or "pair-wired" or "pair-wireless" or "reconnect" or "disconnect" or "ota-start" or "ota-status")) return;
+    try { Console.Error.WriteLine(JsonSerializer.Serialize(new { operation, outcome, pairingId })); }
+    catch (IOException) { }
 }
 
 static object Describe(QuantumBoxConnection.Status status) => new
@@ -60,6 +72,7 @@ static object Describe(QuantumBoxConnection.Status status) => new
     localPort = status.LocalPort,
     contextWindow = status.ContextWindow,
     connectionMode = status.ConnectionMode,
+    pairingId = status.PairingId,
     // This token is for the current computer only and travels solely over the parent pipe.
     token = status.Token,
 };

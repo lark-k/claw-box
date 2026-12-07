@@ -19,7 +19,7 @@ from . import INFO_UUID, REQUEST_UUID, RESPONSE_UUID, SERVICE_UUID
 from .framing import Frames
 from .network import Network
 from .desktop import DesktopBootstrap
-from .protocol import Owners, ProtocolError, Service, canonical
+from .protocol import Owners, ProtocolError, Service, canonical, diagnostic
 from .model import ModelBootstrap
 
 PROPS = "org.freedesktop.DBus.Properties"
@@ -181,6 +181,7 @@ def main():
                     notify.connect("\0" + address[1:] if address.startswith("@") else address)
                     notify.sendall(b"READY=1")
             print("ClawBox Bluetooth provisioning ready", flush=True)
+            diagnostic("box.network.started")
         dbus.Interface(adapter, "org.bluez.LEAdvertisingManager1").RegisterAdvertisement(
             app.advertisement.get_path(), dbus.Dictionary(signature="sv"),
             reply_handler=advertised, error_handler=failed)

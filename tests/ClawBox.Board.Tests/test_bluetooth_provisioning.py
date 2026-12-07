@@ -311,6 +311,7 @@ class ModelBootstrapTests(unittest.TestCase):
                 first, second = setup.setup(a), setup.setup(b)
                 self.assertEqual(first, setup.setup(a))
             self.assertNotEqual(first["token"], second["token"])
+            self.assertNotEqual(first["pairingId"], second["pairingId"])
             self.assertEqual("test-model", first["model"])
             self.assertEqual(262144, first["contextWindow"])
             self.assertEqual(18792, first["port"])

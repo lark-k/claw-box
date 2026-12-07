@@ -20,6 +20,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Quantum model gateway tests failed.' }
     & node --test tests/Quantum.ModelGateway.Tests/profile.test.mjs
     if ($LASTEXITCODE -ne 0) { throw 'Quantum profile compatibility tests failed.' }
+    & node --experimental-transform-types --test tests/Quantum.Diagnostics.Tests/desktop.test.mjs
+    if ($LASTEXITCODE -ne 0) { throw 'Quantum desktop diagnostics tests failed.' }
     & (Join-Path $PSScriptRoot 'Test-DesktopStateRepair.ps1')
     & (Join-Path $repoRoot 'tests/ClawBox.Installer.Tests/Test-StartupReport.ps1')
     & $dotnet format ClawBox.sln whitespace --verify-no-changes --no-restore

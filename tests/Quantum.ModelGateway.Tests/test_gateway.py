@@ -7,10 +7,13 @@ import unittest
 import os
 import subprocess
 import tempfile
+import sys
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-spec = importlib.util.spec_from_file_location('gateway', Path(__file__).parents[2] / 'src/Quantum.ModelGateway/gateway.py')
+source_dir = Path(__file__).parents[2] / 'src/Quantum.ModelGateway'
+sys.path.insert(0, str(source_dir))
+spec = importlib.util.spec_from_file_location('gateway', source_dir / 'gateway.py')
 gateway = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gateway)
 TOKEN = 'client-test-token-not-production'
@@ -31,6 +34,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        self.server.received_operation = self.headers.get('X-Quantum-Operation-Id')
         self.server.received = (self.headers.get('Authorization'), self.rfile.read(int(self.headers['Content-Length'])))
         self.send_response(self.server.status)
         self.send_header('Content-Type', 'text/event-stream')
@@ -77,6 +81,24 @@ class Tests(unittest.TestCase):
     def test_wrong_credential_does_not_reach_model(self):
         self.assertEqual(self.request(token='wrong').status, 401)
         self.assertFalse(hasattr(self.model, 'received'))
+
+    def test_diagnostics_correlate_the_authenticated_pair_without_forwarding_the_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owner = 'a' * 64
+            client = 'paired-credential-test-only-' + 'a' * 32
+            pair = '390e02f4-bbe9-4ba3-aa31-8b307eba5b9a'
+            operation = '38f77abc-2950-428a-91ed-fa44549fc4be'
+            path = Path(directory) / 'clients.json'
+            path.write_text(json.dumps({owner: client}))
+            path.with_name('pairing-' + owner).write_text(pair)
+            self.relay.config['clientTokensFile'] = str(path)
+            self.model.release.set()
+            with patch.object(gateway, 'emit') as emit:
+                result = self.request(token=client, extra={'X-Quantum-Operation-Id': operation})
+                self.assertEqual(result.status, 200)
+                result.read()
+                emit.assert_called_once_with('box.gateway.upstream_selected', pair, operation)
+            self.assertIsNone(self.model.received_operation)
 
     def test_ota_gateway_only_relays_matching_desktop_release(self):
         self.relay.release = "1.2.0"

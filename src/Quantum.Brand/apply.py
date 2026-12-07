@@ -97,11 +97,11 @@ def apply_box_routing(text):
          '  private boxRouter: { base: string; router: QuantumBoxRouter } | undefined\n'),
         ('    const updates = conversationUpdates(model)\n    // pi-ai collapses',
          '''    let boxRoute: ReturnType<QuantumBoxRouter['forTurn']> | undefined
-    if (options.provider === 'quantum-box-device' && options.model === boxAutomaticRoute) {
+    if (options.provider === 'quantum-box-device' && (options.model === boxAutomaticRoute || QuantumBoxRouter.supports(model.baseUrl))) {
       if (this.boxRouter?.base !== model.baseUrl) {
         this.boxRouter = { base: model.baseUrl, router: new QuantumBoxRouter(model.baseUrl) }
       }
-      boxRoute = this.boxRouter.router.forTurn(options.signal)
+      boxRoute = this.boxRouter.router.forTurn(options.signal, options.model === boxAutomaticRoute)
     }
     const updates = conversationUpdates(model)
     // pi-ai collapses'''),
@@ -221,17 +221,23 @@ def apply():
 
     main = 'apps/desktop/src/main.ts'
     def native_identity(text):
-        text = product_text(text).replace("import { installFileActions }", "import { existsSync } from 'node:fs'\nimport { QuantumCompanion } from './quantum-companion.ts'\nimport { QuantumOta } from './quantum-ota.ts'\nimport { installFileActions }", 1)
+        text = product_text(text).replace("import { installFileActions }", "import { existsSync } from 'node:fs'\nimport { QuantumCompanion } from './quantum-companion.ts'\nimport { QuantumOta } from './quantum-ota.ts'\nimport { startDesktopDiagnostics } from './quantum-diagnostics-desktop.ts'\nimport { installFileActions }", 1)
         text = text.replace('let focusPrimaryWindow =',
                             "app.setName('Quantum Harness')\nif (process.platform === 'win32') app.setAppUserModelId('com.quantum.harness.next')\n\nlet focusPrimaryWindow =", 1)
         text = text.replace('    width: 1280,', "    title: 'Quantum Harness',\n    icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon-windows.png'),\n    width: 1280,", 1)
         text = text.replace('stopAccount = accountBackend.watch(', "if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum') stopAccount = accountBackend.watch(", 1)
         text = text.replace('needsWelcome(', "quantumNeedsWelcome(")
         text = text.replace("let focusPrimaryWindow =", "const quantumNeedsWelcome = (value: Parameters<typeof needsWelcome>[0]) => process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && needsWelcome(value)\n\nlet focusPrimaryWindow =", 1)
-        text = text.replace('  installDesktopDirectoryPicker(() => mainWindow)', '''  if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum') {
-    const quantumBox = new QuantumCompanion(existsSync(join(process.resourcesPath, 'quantum-ota.json')) ? app.getVersion() : undefined)
+        text = replace_exact(text, '  let hostEnvironment: NodeJS.ProcessEnv = process.env\n  const prepareHostEnvironment = async (): Promise<void> => { hostEnvironment = await loginShell }',
+            """  const diagnostics = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? startDesktopDiagnostics() : undefined
+  let hostEnvironment: NodeJS.ProcessEnv = process.env
+  const prepareHostEnvironment = async (): Promise<void> => {
+    hostEnvironment = { ...await loginShell, QUANTUM_DIAGNOSTICS_PIPE: diagnostics?.pipe }
+  }""")
+        text = text.replace('  installDesktopDirectoryPicker(() => mainWindow)', '''  if (diagnostics) {
+    const quantumBox = new QuantumCompanion(existsSync(join(process.resourcesPath, 'quantum-ota.json')) ? app.getVersion() : undefined, diagnostics.companion)
     const quantumOta = new QuantumOta(quantumBox, () => mainWindow, version => prepareUpdateRestart(version, true),
-      message => { publishUpdate({ phase: 'error', failedOperation: 'install', message }) })
+      message => { diagnostics.updateFailed(); publishUpdate({ phase: 'error', failedOperation: 'install', message }) })
     ipcMain.handle('quantum-box:call', (event, request: unknown) => {
       assertDesktopSender(event, ['app'])
       if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('Rejected box command')
@@ -243,9 +249,9 @@ def apply():
         if (request.op === 'open-location-settings') return shell.openExternal('ms-settings:privacy-location')
         if (request.op === 'open-bluetooth-settings') return shell.openExternal('ms-settings:bluetooth')
       }
-      return quantumBox.call(request)
+      return quantumBox.call(request).then(result => { diagnostics.connection(result); return result })
     })
-    app.on('will-quit', () => { quantumBox.dispose() })
+    app.on('will-quit', () => { quantumBox.dispose(); diagnostics.close() })
   }
   installDesktopDirectoryPicker(() => mainWindow)''', 1)
         text = replace_exact(
@@ -296,6 +302,8 @@ def apply():
     # Compose from the same baseline; the prior product-only pass is an accepted intermediate.
     edit(main, native_identity)
     publish('apps/desktop/src/quantum-companion.ts', (Path(__file__).parent / 'quantum-companion.ts').read_bytes())
+    for source in ('quantum-diagnostics.ts', 'quantum-diagnostics-desktop.ts'):
+        publish(f'apps/desktop/src/{source}', (Path(__file__).parent / source).read_bytes())
     publish('apps/desktop/src/quantum-ota.ts', (Path(__file__).parent / 'quantum-ota.ts').read_bytes())
     publish('apps/desktop/tests/quantum-ota.spec.ts', (Path(__file__).parent / 'quantum-ota.spec.ts').read_bytes())
     edit('apps/desktop/scripts/desktop-build-version.mjs', lambda text: replace_exact(

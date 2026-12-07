@@ -1,4 +1,6 @@
 import { boxAutomaticRoute, boxServerOf, boxServers, orderedBoxModels, type BoxServer } from './box-routing-policy.ts'
+import { randomUUID } from 'node:crypto'
+import { createConnection } from 'node:net'
 
 const rejected = new Set([404, 410, 429, 503])
 const recoverableStreamFailures = new Set(['TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'SERVER', 'EMPTY_RESPONSE'])
@@ -34,7 +36,16 @@ async function readGatewayJson(response: Response): Promise<unknown> {
 }
 
 type Availability = { model?: string; retryAt: number }
-type TurnRoute = { model?: string; stopped?: boolean }
+type TurnRoute = { model?: string; stopped?: boolean; operationId?: string }
+
+function diagnostic(kind: 'selected' | 'fallback' | 'failure', operationId: string, port: number) {
+  const pipe = process.env.QUANTUM_DIAGNOSTICS_PIPE
+  if (process.platform !== 'win32' || !pipe?.startsWith('\\\\.\\pipe\\quantum-diagnostics-')) return
+  const client = createConnection(pipe, () => client.end(JSON.stringify({ kind, operationId, port })))
+  client.setTimeout(1000, () => client.destroy())
+  client.on('error', () => client.destroy())
+  client.unref()
+}
 
 function unavailable(): Response {
   return Response.json({ error: { message: 'model_service_unavailable' } }, { status: 503 })
@@ -46,13 +57,20 @@ export class QuantumBoxRouter {
   private readonly unavailable = new Map<BoxServer, Availability>()
   private readonly verified = new Map<string, { model: string; expires: number }>()
   private readonly chatUrl: string
+  private readonly port: number
+
+  static supports(base: string): boolean {
+    let url: URL
+    try { url = new URL(base) } catch { return false }
+    const versioned = /^\/app\/(0|[1-9][0-9]{0,7})(\.(0|[1-9][0-9]{0,7})){2}\/v1$/u.test(url.pathname)
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port !== ''
+      && (url.pathname === '/v1' || versioned) && !url.username && !url.password && !url.search && !url.hash
+  }
 
   constructor(private readonly base: string, private readonly send: typeof fetch = fetch, private readonly now = Date.now) {
-    const url = new URL(base)
-    const versioned = /^\/app\/(0|[1-9][0-9]{0,7})(\.(0|[1-9][0-9]{0,7})){2}\/v1$/u.test(url.pathname)
-    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.port === '' || (url.pathname !== '/v1' && !versioned)
-      || url.username || url.password || url.search || url.hash) throw new Error('Invalid Quantum Box tunnel')
+    if (!QuantumBoxRouter.supports(base)) throw new Error('Invalid Quantum Box tunnel')
     this.chatUrl = `${base}/chat/completions`
+    this.port = Number(new URL(base).port)
   }
 
   private markUnavailable(model: string): void {
@@ -143,11 +161,13 @@ export class QuantumBoxRouter {
     return true
   }
 
-  forTurn(signal: AbortSignal | undefined) {
+  forTurn(signal: AbortSignal | undefined, automatic = true) {
+    if (!automatic) return this.observeExplicit(signal)
     const turn = (signal === undefined ? undefined : this.turns.get(signal)) ?? {}
     if (signal !== undefined) this.turns.set(signal, turn)
     const fail = (code: string) => {
       if (turn.model !== undefined && !signal?.aborted && recoverableStreamFailures.has(code)) {
+        if (!turn.stopped && turn.operationId) diagnostic('failure', turn.operationId, this.port)
         this.markUnavailable(turn.model)
         turn.stopped = true
       }
@@ -166,15 +186,26 @@ export class QuantumBoxRouter {
       })
       const tools = Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== 'none'
       const send = async (model: string): Promise<Response> => {
+        const operationId = randomUUID()
+        turn.operationId = operationId
+        headers.set('X-Quantum-Operation-Id', operationId)
         try {
           const response = await this.send(this.chatUrl, {
             method: 'POST', headers, signal: request.signal, redirect: 'error', body: JSON.stringify({ ...body, model }),
           })
-          if (response.ok) turn.model = model
-          else if (rejected.has(response.status) || response.status >= 500) this.markUnavailable(model)
+          if (response.ok) {
+            turn.model = model
+            diagnostic('selected', operationId, this.port)
+          } else if (rejected.has(response.status) || response.status >= 500) {
+            this.markUnavailable(model)
+            diagnostic(rejected.has(response.status) ? 'fallback' : 'failure', operationId, this.port)
+          }
           return response
         } catch (error) {
-          if (!signal?.aborted) this.markUnavailable(model)
+          if (!signal?.aborted) {
+            this.markUnavailable(model)
+            diagnostic('failure', operationId, this.port)
+          }
           turn.stopped = true
           throw error
         }
@@ -210,5 +241,36 @@ export class QuantumBoxRouter {
       return unavailable()
     }
     return { fetch: routedFetch, fail }
+  }
+
+  private observeExplicit(signal: AbortSignal | undefined) {
+    let active: { id: string; signal?: AbortSignal | null } | undefined
+    const observedFetch: typeof fetch = async (input, init) => {
+      const original = input instanceof Request ? input : undefined
+      const url = original?.url ?? String(input)
+      const method = init?.method ?? original?.method ?? 'GET'
+      if (url !== this.chatUrl || method.toUpperCase() !== 'POST') return this.send(input, init)
+      const operation = { id: randomUUID(), signal: init?.signal === undefined ? original?.signal ?? signal : init.signal }
+      active = undefined
+      const headers = new Headers(init?.headers ?? original?.headers)
+      headers.set('X-Quantum-Operation-Id', operation.id)
+      try {
+        const response = await this.send(input, { ...init, headers })
+        if (response.ok) active = operation
+        diagnostic(response.ok ? 'selected' : 'failure', operation.id, this.port)
+        return response
+      } catch (error) {
+        if (!operation.signal?.aborted) diagnostic('failure', operation.id, this.port)
+        throw error
+      }
+    }
+    return {
+      fetch: observedFetch,
+      fail: (code: string) => {
+        if (!active || active.signal?.aborted || !recoverableStreamFailures.has(code)) return
+        diagnostic('failure', active.id, this.port)
+        active = undefined
+      },
+    }
   }
 }
