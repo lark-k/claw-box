@@ -5,7 +5,6 @@ $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $buildLock = [Threading.Mutex]::new($false, 'Local\QuantumHarnessNextBuild')
 $buildOwned = $false
 $priorOtaConfig = $env:QUANTUM_OTA_CONFIG
-$priorPackagingPreset = $env:DSH_PACKAGING_PRESET
 try {
 try { $buildOwned = $buildLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $buildOwned = $true }
 if (-not $buildOwned) { throw 'Exit the running preview or wait for the other build before packaging.' }
@@ -26,10 +25,6 @@ if ($OtaConfig) {
         $feedUri = [Uri]::new($feed)
         if ($feedUri.Scheme -ne 'https' -or $feedUri.UserInfo -or $feedUri.Fragment) { throw 'Expected a public HTTPS update feed.' }
     }
-    if (-not $env:DSH_PACKAGING_CONFIG_DIR -or -not [IO.Path]::IsPathFullyQualified($env:DSH_PACKAGING_CONFIG_DIR)) {
-        throw 'Set DSH_PACKAGING_CONFIG_DIR to the absolute directory containing the protected Windows signing preset.'
-    }
-    $env:DSH_PACKAGING_PRESET = 'production'
 } else {
     Remove-Item Env:QUANTUM_OTA_CONFIG -ErrorAction SilentlyContinue
 }
@@ -50,22 +45,19 @@ $savedToken = $env:QUANTUM_GATEWAY_TOKEN
 Remove-Item Env:QUANTUM_GATEWAY_TOKEN -ErrorAction SilentlyContinue
 Push-Location (Join-Path $repo 'src/Quantum.Harness.Upstream')
 try {
-    $packageArgs = @('--filter', '@deepseek-ai/dsh-desktop', 'exec', 'tsx', 'scripts/package-target.ts', 'win-x64')
-    if (-not $OtaConfig) { $packageArgs += '--unsigned' }
+    $packageArgs = @('--filter', '@deepseek-ai/dsh-desktop', 'exec', 'tsx', 'scripts/package-target.ts', 'win-x64', '--unsigned')
     if ($BuildVersion) { $packageArgs += @('--build-version', $BuildVersion) }
     & npx.cmd --yes --package=node@24.9.0 --package=pnpm@11.28.5 -- pnpm @packageArgs
     if ($LASTEXITCODE -ne 0) { throw 'Quantum Harness installer build failed.' }
     $brandHash = (Get-FileHash -LiteralPath (Join-Path (Get-Location) '.dsh-build/quantum-brand.json') -Algorithm SHA256).Hash
     $stagedExecutable = Join-Path $env:QUANTUM_SMOKE_APPLICATION_DIRECTORY 'Quantum Harness.exe'
     $brandHash | Set-Content -LiteralPath "$stagedExecutable.quantum-brand.sha256" -Encoding ascii
-    $artifactFolder = if ($OtaConfig) { 'artifacts' } else { 'unsigned-artifacts' }
-    $source = Join-Path (Get-Location) "apps/desktop/.desktop-build/targets/win-x64/$artifactFolder"
+    $source = Join-Path (Get-Location) 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
     $destination = $releaseOutput
     New-Item -ItemType Directory -Force $destination | Out-Null
     if ($OtaConfig) {
         $installers = @(Get-ChildItem -LiteralPath $source -File -Filter "*-$BuildVersion-*.exe")
-        if ($installers.Count -ne 1) { throw 'Expected one signed Windows installer for this release.' }
-        if ((Get-AuthenticodeSignature -LiteralPath $installers[0].FullName).Status -ne 'Valid') { throw 'Windows installer signature verification failed.' }
+        if ($installers.Count -ne 1) { throw 'Expected one Windows installer for this release.' }
         Copy-Item -LiteralPath $installers[0].FullName, ($installers[0].FullName + '.blockmap') -Destination $destination
         return
     }
@@ -93,7 +85,6 @@ SHA256SUMS.txt 用于核对安装包是否传输完整。
 } finally { Pop-Location; $env:QUANTUM_GATEWAY_TOKEN = $savedToken }
 } finally {
     $env:QUANTUM_OTA_CONFIG = $priorOtaConfig
-    $env:DSH_PACKAGING_PRESET = $priorPackagingPreset
     if ($buildOwned) { $buildLock.ReleaseMutex() }
     $buildLock.Dispose()
 }

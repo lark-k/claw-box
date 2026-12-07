@@ -12,11 +12,19 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 
 MANIFEST_CONTEXT = b"clawbox-ota-manifest-v1\0"
-BUNDLE_CONTEXT = b"clawbox-ota-bundle-digest-v1\0"
 MAX_MANIFEST = 64 * 1024
-ARTIFACTS = frozenset(("installer", "blockmap", "windows_metadata", "box_bundle"))
+WINDOWS_TARGET = "windows-x64"
+BOARD_TARGET = "rk3568"
+BOARD_ARTIFACT = (BOARD_TARGET, "bundle")
+RELEASE_ARTIFACTS = frozenset({
+    BOARD_ARTIFACT,
+    (WINDOWS_TARGET, "installer"),
+    (WINDOWS_TARGET, "blockmap"),
+    (WINDOWS_TARGET, "update_metadata"),
+})
 VERSION = re.compile(r"(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+ARTIFACT_TOKEN = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 
 
 def checkpoint_path(state, channel):
@@ -76,7 +84,18 @@ def decode(value, size=None):
     return result
 
 
-def read_manifest(data, key: Ed25519PublicKey, channel, now=None):
+def artifact_key(artifact):
+    return artifact["target"], artifact["role"]
+
+
+def select_artifact(manifest, target, role):
+    for artifact in manifest["artifacts"]:
+        if artifact_key(artifact) == (target, role):
+            return artifact
+    raise ValueError(f"Missing release artifact for {target}/{role}")
+
+
+def read_manifest(data, key: Ed25519PublicKey, channel, now=None, *, required=(BOARD_ARTIFACT,)):
     if len(data) > MAX_MANIFEST:
         raise ValueError("Manifest exceeds limit")
     envelope = parse_json(data)
@@ -89,7 +108,7 @@ def read_manifest(data, key: Ed25519PublicKey, channel, now=None):
         "format", "channel", "sequence", "expires", "release", "hardware", "state_schema", "artifacts"
     }:
         raise ValueError("Invalid manifest fields")
-    if type(manifest["format"]) is not int or manifest["format"] != 1 or manifest["channel"] != channel:
+    if type(manifest["format"]) is not int or manifest["format"] != 2 or manifest["channel"] != channel:
         raise ValueError("Unsupported manifest format or channel")
     if type(manifest["sequence"]) is not int or not 0 < manifest["sequence"] <= 2**53 - 1:
         raise ValueError("Invalid publication sequence")
@@ -104,14 +123,18 @@ def read_manifest(data, key: Ed25519PublicKey, channel, now=None):
     if manifest["hardware"] != "rk3568" or type(manifest["state_schema"]) is not int or manifest["state_schema"] != 1:
         raise ValueError("Unsupported hardware or persistent-state schema")
     artifacts = manifest["artifacts"]
-    if not isinstance(artifacts, dict) or artifacts.keys() != ARTIFACTS:
-        raise ValueError("Incomplete release artifacts")
-    for name, artifact in artifacts.items():
-        fields = {"url", "sha256", "size"}
-        if name == "box_bundle":
-            fields.add("signature")
-        if not isinstance(artifact, dict) or artifact.keys() != fields:
+    if not isinstance(artifacts, list):
+        raise ValueError("Expected a release artifact list")
+    seen = set()
+    for artifact in artifacts:
+        if not isinstance(artifact, dict) or artifact.keys() != {"target", "role", "url", "sha256", "size"}:
             raise ValueError("Invalid artifact fields")
+        identity = artifact_key(artifact)
+        if any(not isinstance(value, str) or not ARTIFACT_TOKEN.fullmatch(value) for value in identity):
+            raise ValueError("Invalid artifact target or role")
+        if identity in seen:
+            raise ValueError("Duplicate release artifact")
+        seen.add(identity)
         url = https_url(artifact["url"])
         if f'/v{manifest["release"]}/' not in urlsplit(url).path:
             raise ValueError("Artifact URL must identify this release")
@@ -119,8 +142,8 @@ def read_manifest(data, key: Ed25519PublicKey, channel, now=None):
             raise ValueError("Invalid artifact digest")
         if type(artifact["size"]) is not int or not 0 < artifact["size"] <= 2**32:
             raise ValueError("Invalid artifact size")
-        if name == "box_bundle":
-            key.verify(decode(artifact["signature"], 64), BUNDLE_CONTEXT + bytes.fromhex(artifact["sha256"]))
+    if not seen.issuperset(required):
+        raise ValueError("Incomplete release artifacts")
     return manifest
 
 

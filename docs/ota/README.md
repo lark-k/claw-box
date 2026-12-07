@@ -1,20 +1,24 @@
 # ClawBox OTA Policy
 
+[简体中文](README.zh-CN.md) · [OTA operations guide](operation-guidence.md)
+
 ClawBox ships one coordinated OTA release with two independently installable packages. The first release covers Quantum Harness on Windows and the `clawbox-network` and `quantum-model-gateway` services on the RK3568 box. Debian images, kernels, and drivers require a separate maintenance and recovery plan.
 
 Start an in-app update from a connected Windows desktop. The updater brings the box and desktop to the latest signed release on their configured channel, updating the box first when both need an update. Normal use requires matching release IDs. Other paired PCs may temporarily lose access until they update.
 
 ## Current status
 
-The repository contains the OTA updater, factory provisioning, and the CNB pilot and stable publishing jobs. The protected runner supplies the OTA signing key, Authenticode credential, and publishing token. Preview builds remain unsigned. A signed pilot on the intended CNB feeds and RK3568 hardware is required before stable promotion. [Release runbook](../../docs/development/ota-release.md)
+The repository contains the OTA updater, factory provisioning, and the CNB pilot and stable publishing jobs. The protected runner supplies the OTA signing key and publishing token. Windows installers are currently unsigned. A signed pilot on the intended CNB feeds and RK3568 hardware is required before stable promotion. [OTA operations guide](operation-guidence.md)
 
 ## Contents
 
 - [Getting started](#getting-started)
 - [Installing updates](#installing-updates)
 - [Publishing releases](#publishing-releases)
+  - [Software signing and verification](#software-signing-and-verification)
 - [Testing and recovery](#testing-and-recovery)
-- [Follow-up](#follow-up)
+- [TODO](#todo)
+- [Appendix on Windows packaging options](#appendix-on-windows-packaging-options)
 
 ## Getting started
 
@@ -22,7 +26,7 @@ The repository contains the OTA updater, factory provisioning, and the CNB pilot
 
 There are no deployed boxes to migrate. Provision the first boxes with a complete OTA-managed application release, the on-demand updater service, the trusted public verification key, and the configured HTTPS feed. Record the initial release ID and persistent-state schema. Keep SSH identity, pairing records, Wi-Fi settings, and gateway credentials outside versioned code directories. The exact file hash in the older in-place migration applies only to that legacy script. OTA uses bundle hashes to verify downloads and checks supported hardware and state separately. [Legacy box migration script](../../scripts/board/install-quantum-services.py)
 
-Publish the matching Authenticode-signed Windows installer with the update button and progress view. [Desktop release process](../../docs/development/harness-next.md#quantum-品牌安装包)
+Publish the matching Windows installer with the update button and progress view. [Desktop release process](../development/harness-next.md#quantum-品牌安装包)
 
 ## Installing updates
 
@@ -50,33 +54,108 @@ Publish the matching Authenticode-signed Windows installer with the update butto
 
 ### Release repositories and HTTPS storage
 
-Keep source and build configuration in the private CNB `claw-box` repository. Use a separate public CNB repository, proposed as `quantum.intelligence/claw-box-releases`, for distribution. Keep its Git contents limited to a public README and release notes so the source archives CNB generates from its tags contain only public material. Upload packages and metadata as CNB Release attachments. The planned release job will use protected publishing and signing credentials. Anyone can download the public attachments, and neither updater needs a CNB token. [CNB release permissions](https://docs.cnb.cool/en/guide/role-permissions.html#release-version)
+Keep source and build configuration in the private CNB `claw-box` repository. Use a separate public CNB repository, proposed as `quantum.intelligence/claw-box-releases`, for distribution. Keep its Git contents limited to a public README and release notes so the source archives CNB generates from its tags contain only public material. Upload packages and metadata as CNB Release attachments. The release job uses protected publishing and signing credentials. Anyone can download the public attachments, and neither updater needs a CNB token. [CNB release permissions](https://docs.cnb.cool/en/guide/role-permissions.html#release-version)
 
 #### Release files
 
 | Release attachment | Purpose |
 | --- | --- |
-| `QuantumHarness-1.5.0-Setup.exe` | Authenticode-signed Windows NSIS installer for manual installations and updates. |
+| `QuantumHarness-1.5.0-Setup.exe` | Windows NSIS installer for manual installations and updates. |
 | `QuantumHarness-1.5.0-Setup.exe.blockmap` | Block locations and checksums used by the desktop updater to select byte ranges from the installer. |
-| `latest.yml` | Windows update metadata for the stable channel. The pilot channel has its own update metadata. |
-| Signed RK3568 application bundle | Versioned package for the box's two application services. |
+| `latest.yml` | Windows update metadata for the release. Pilot and stable can reference the same file. |
+| RK3568 application bundle | Versioned package for the box's two application services. |
 | Signed release metadata | Coordinated release ID, component versions, package URLs and hashes, supported hardware, and persistent-state requirements. |
 
 #### Update channels
+
+An update channel determines where a device checks for updates and which releases it can receive.
+
+- **Pilot** serves test devices. Use it to verify installation, updates, and rollback for a new release.
+- **Stable** serves devices in regular use. After pilot validation, promote the same packages to stable.
 
 Use CNB's built-in HTTPS release attachment URLs directly from Windows and the box. The initial plan needs no custom domain, separate object store, or application backend. Use versioned tags for installer, blockmap, and box bundle URLs, for example `https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v1.5.0/QuantumHarness-1.5.0-Setup.exe`. Keep previously published artifacts available at their original URLs. Use separate, stable HTTPS entry points for pilot and stable metadata. CNB's `latest` download route is a candidate for stable. Verify both channel URLs and promotion behavior before embedding them in the bootstrap builds. If CNB cannot provide reliable channel URLs, use static HTTPS storage for the feeds. [Example CNB `latest` feed](https://github.com/cnskycn/deepseek-harness-desktop/releases) · [Tencent COS default HTTPS endpoints](https://cloud.tencent.com/document/product/436/56560)
 
 CI uploads the versioned files before publishing the signed pilot metadata. After pilot validation, publish stable metadata pointing to the same tested artifacts. Both updaters verify signed release metadata and artifact integrity before installing.
 
-### CI signing and device verification
+### Software signing and verification
 
-Before the first OTA release, generate the OTA signing key and protect private-key access in the release signing environment. Configure the release job to sign the release metadata and RK3568 bundle, and to sign the Windows installer with the separate Authenticode credential. Provide the trusted public verification key through factory provisioning and the signed Windows installer. The release job can also use that public key to verify the signed outputs before publishing. [Electron Builder auto-update](https://www.electron.build/docs/features/auto-update/) · [The Update Framework specification](https://theupdateframework.github.io/specification/latest/)
+Each new channel manifest has **four SHA-256 digests and one Ed25519 signature**. The four digests cover the Windows installer, its blockmap, the Windows update metadata (`latest.yml`), and the RK3568 box bundle. Each artifact entry also records its URL and size. The OTA private key signs the manifest payload, which includes all four digests. Protecting the four digests takes one manifest signature. The Windows installer and box bundle have no separate OTA signatures. This count covers the manifest fields. Electron’s SHA-512 metadata checks and the signatures on OTA control requests are separate.
+
+**The signing input** consists of the fixed `clawbox-ota-manifest-v1` prefix, a zero byte, and the original bytes obtained by Base64-decoding `payload`, in that order. Devices verify those bytes directly, without regenerating the JSON.
+
+- **Digest (SHA-256)** checks whether the downloaded file matches the recorded bytes. Anyone can calculate a digest without a key.
+- **Signature (Ed25519)** proves that the holder of the OTA private key approved the exact manifest bytes. The desktop and box use the trusted public key to check the signature before relying on the digests.
+
+When a release moves from pilot to stable, the artifacts and their four digests stay the same. CI signs a new manifest with the stable channel, publication sequence, and expiry. Pilot and stable each have one manifest signature.
+
+#### Example manifest
+
+The published `manifest.json` has exactly these two top-level fields. Both values are Base64 strings. The example uses placeholders for the encoded values.
+
+```json
+{
+  "payload": "<Base64-encoded manifest payload>",
+  "signature": "<Base64-encoded Ed25519 signature>"
+}
+```
+
+Decoding `payload` reveals the JSON structure below. The release, URLs, sizes, and digests are illustrative.
+
+Format 2 uses a flat artifact list. Each entry identifies its intended platform or device with `target` and its purpose with `role`. The pair is unique within a manifest. To add a supported target, add entries with its target name and the roles it needs, then teach its updater to select those entries. Existing targets keep the same fields.
+
+```json
+{
+  "format": 2,
+  "channel": "pilot",
+  "sequence": 7,
+  "expires": "2099-01-01T00:00:00Z",
+  "release": "1.5.0",
+  "hardware": "rk3568",
+  "state_schema": 1,
+  "artifacts": [
+    {
+      "target": "windows-x64",
+      "role": "installer",
+      "url": "https://example.test/releases/v1.5.0/quantum-harness-1.5.0-win-x64-unsigned.exe",
+      "size": 120000000,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "target": "windows-x64",
+      "role": "blockmap",
+      "url": "https://example.test/releases/v1.5.0/quantum-harness-1.5.0-win-x64-unsigned.exe.blockmap",
+      "size": 42000,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "target": "windows-x64",
+      "role": "update_metadata",
+      "url": "https://example.test/releases/v1.5.0/latest.yml",
+      "size": 380,
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "target": "rk3568",
+      "role": "bundle",
+      "url": "https://example.test/releases/v1.5.0/ClawBox-1.5.0-rk3568.tar.gz",
+      "size": 1250000,
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+  ]
+}
+```
+
+Each OTA control request also carries one signature from the paired PC over a fresh challenge, the operation, and the target release when applicable. The box verifies it with the recorded pairing public key. This signature authorizes the request. The SSH handshake separately authenticates the connection.
+
+In-app updates verify the release automatically. For first-time installation or manual recovery, the operator or user must perform the [manual installer verification](operation-guidence.md#verify-a-windows-installer-before-manual-installation) before running the `.exe`. The installer does not enforce that step. Windows may warn about or block the unsigned installer under local policy.
 
 ### Windows differential downloads
 
-Configure Electron's generic provider with `useMultipleRangeRequest: false`. A one-byte request to each of two public CNB Windows release attachments returned `206 Partial Content` after redirects. A request for two ranges against the DeepSeek Harness attachment returned only the first range. The desktop updater can use the old and new blockmaps and its cached installer to fetch changed bytes from the new `.exe`, one range per request. If differential download is unavailable, the updater can download the full signed installer. [Tested CNB installer](https://cnb.cool/cnskycn/deepseek-harness-desktop/-/releases/download/latest/DeepSeek-Harness-Setup-1.4.5.exe) · [Electron Builder generic provider options](https://www.electron.build/docs/api/builder-util-runtime.interface.genericserveroptions/#usemultiplerangerequest)
+Configure Electron's generic provider with `useMultipleRangeRequest: false`. A one-byte request to each of two public CNB Windows release attachments returned `206 Partial Content` after redirects. A request for two ranges against the DeepSeek Harness attachment returned only the first range. The desktop updater can use the old and new blockmaps and its cached installer to fetch changed bytes from the new `.exe`, one range per request. If differential download is unavailable, the updater can download the full installer. [Tested CNB installer](https://cnb.cool/cnskycn/deepseek-harness-desktop/-/releases/download/latest/DeepSeek-Harness-Setup-1.4.5.exe) · [Electron Builder generic provider options](https://www.electron.build/docs/api/builder-util-runtime.interface.genericserveroptions/#usemultiplerangerequest)
 
-Before promoting the pilot, test an update between two signed ClawBox builds using the intended CNB URLs. Confirm anonymous metadata and package downloads from Windows and the box, verify that the desktop downloads only the changed installer ranges when its cache is present, and verify the full-installer fallback with an empty cache.
+Before promoting the pilot, test an update between two ClawBox releases with signed manifests using the intended CNB URLs. Confirm anonymous metadata and package downloads from Windows and the box, verify that the desktop downloads only the changed installer ranges when its cache is present, and verify the full-installer fallback with an empty cache.
+
+The desktop downloads the new blockmap from the URL in the signed manifest and checks its size and SHA-256 digest before handing the bytes to Electron Updater. Electron handles the previous blockmap and requests installer byte ranges directly from storage. If the new blockmap is unavailable, larger than 16 MiB, invalid, or fails verification, Electron falls back to the full installer. The desktop verifies the completed installer on either path.
 
 ### Hosting alternatives
 
@@ -92,9 +171,17 @@ Before promoting the pilot, test an update between two signed ClawBox builds usi
 
 - **On the box**, verify that both services start, BLE advertising is active, the network service is healthy, and the local gateway responds independently of upstream model availability. Preserve existing pairing and Wi-Fi settings. The initiating desktop verifies it can reconnect using its existing pairing.
 - **On rollback**, restore the previous known-good box release if activation checks fail. State migrations must preserve that release's ability to run. If the desktop has already moved to a newer release when a box rollback occurs, show **Update required** and use the same connected update procedure to recover when an eligible release is available.
-- **If the Windows app cannot connect to the box and read its version**, the user must update the app manually. This can happen if a new PC cannot pair or if a previously paired PC cannot reconnect after the box updates due to version incompatibility. Get the box's current version from the PC that started the update or from the operator. Download and run the signed Windows installer for that version from CNB, then reopen the app and connect to the box.
+- **If the Windows app cannot connect to the box and read its version**, the user must update the app manually. This can happen if a new PC cannot pair or if a previously paired PC cannot reconnect after the box updates due to version incompatibility. Get the box's current version from the PC that started the update or from the operator. Download the Windows installer for that version from CNB, verify it against the signed manifest, and run it, then reopen the app and connect to the box.
 - **Before promotion**, test BLE discovery and pairing from a fresh PC, Wi-Fi provisioning, model discovery, and a streaming chat with matching releases on real hardware. Also test mismatch handling with two paired PCs, box-only and desktop-only updates, a coordinated update, interrupted connectivity, a failed service restart with rollback, and a feed that offers a release older than an installed component.
 
-## Follow-up
+## TODO
+
+- [ ] Obtain a publicly trusted Windows Authenticode code-signing credential. Sign and timestamp the installer in CI, verify the expected publisher in the desktop updater, and test manual installation on a clean PC.
 
 - [ ] Define who handles Debian security patches, kernel and driver fixes, and base image upgrades on supported RK3568 boxes. Document a manual maintenance and recovery procedure for changes that can affect boot or network access. Keep the first OTA release focused on application updates.
+
+## Appendix on Windows packaging options
+
+- **`--unsigned`** is a command-line flag for [`package-target.ts`](../../src/Quantum.Harness.Upstream/apps/desktop/scripts/package-target.ts) in the upstream submodule. ClawBox’s Windows packaging script passes it automatically when building the pilot installer, so the installer ships without Authenticode signing. The OTA job still signs the release manifest, which records the installer’s size and SHA-256 digest. [ClawBox Windows packaging script](../../scripts/release/Publish-HarnessNext.ps1)
+- **`PACKAGE_WINDOWS_COMPRESSION_LEVEL`** is an optional build-time environment variable from the upstream Windows packaging workflow. The upstream workflow accepts `3` or `7`. To request `7` for a build, set `$env:PACKAGE_WINDOWS_COMPRESSION_LEVEL = '7'` in the Windows runner’s PowerShell session before building the pilot. The ClawBox CNB job does not set this variable. [Upstream packaging workflow](../../src/Quantum.Harness.Upstream/.github/workflows/windows-package.yml)
+- **Unsigned build behavior**. The packaging setup validates and applies the compression override even in unsigned builds. An explicitly selected packaging preset supplies the non-secret defaults. With no override or configured level, compression defaults to `3`. Stable promotion reuses the pilot installer without recompressing it. [ClawBox branding build setup](../../src/Quantum.Brand/apply.py)

@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/ClawBox.Board.Ota"
 sys.path.insert(0, str(SOURCE))
-from release import MAX_MANIFEST, checkpoint_path, https_url, read_manifest, verify_artifact
+from release import BOARD_ARTIFACT, MAX_MANIFEST, checkpoint_path, https_url, read_manifest, select_artifact, verify_artifact
 from updater import APP, CONFIG, STATE, SERVICES, Updater, board_compatible, systemctl, unpack, write_json
 
 
@@ -74,7 +74,7 @@ def install(args):
         target = APP / "releases" / manifest["release"]
         target.mkdir()
         with args.bundle.open("rb") as source, tempfile.TemporaryFile(dir=APP) as verified:
-            verify_artifact(source, verified, manifest["artifacts"]["box_bundle"])
+            verify_artifact(source, verified, select_artifact(manifest, *BOARD_ARTIFACT))
             verified.seek(0)
             unpack(verified, target)
         (APP / "control").mkdir()

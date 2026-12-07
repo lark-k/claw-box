@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/ClawBox.Board.Ota"))
-from release import MANIFEST_CONTEXT, MAX_MANIFEST, fetch, https_url, read_manifest, version
+from release import MANIFEST_CONTEXT, MAX_MANIFEST, RELEASE_ARTIFACTS, artifact_key, fetch, https_url, read_manifest, version
 
 REPOSITORY = "quantum.intelligence/claw-box-releases"
 API = f"https://api.cnb.cool/{REPOSITORY}/-/releases"
@@ -124,22 +124,24 @@ def publish(args):
     if channel == "pilot":
         envelope = args.pilot_manifest.read_bytes()
     else:
-        pilot = read_manifest(read_feed(args.pilot_feed) or b"", key.public_key(), "pilot")
+        pilot = read_manifest(read_feed(args.pilot_feed) or b"", key.public_key(), "pilot", required=RELEASE_ARTIFACTS)
         if pilot["release"] != args.release:
             raise ValueError("The selected release is no longer on the pilot channel")
         envelope = sign_stable(pilot, args.sequence, args.expires, key)
-    manifest = read_manifest(envelope, key.public_key(), channel)
+    manifest = read_manifest(envelope, key.public_key(), channel, required=RELEASE_ARTIFACTS)
     if manifest["release"] != args.release:
         raise ValueError("Version does not match the requested publication")
     existing = read_feed(feed_context[channel])
     if existing is not None and existing != envelope:
-        previous = read_manifest(existing, key.public_key(), channel, now=datetime(1970, 1, 1, tzinfo=timezone.utc))
-        if manifest["sequence"] <= previous["sequence"] or version(args.release) < version(previous["release"]):
+        previous = read_manifest(existing, key.public_key(), channel, now=datetime(1970, 1, 1, tzinfo=timezone.utc),
+                                 required=RELEASE_ARTIFACTS)
+        new_version, old_version = version(args.release), version(previous["release"])
+        if manifest["sequence"] <= previous["sequence"] or new_version < old_version:
             raise ValueError("Publication would move the channel backwards")
-        if manifest["release"] == previous["release"] and manifest["artifacts"] != previous["artifacts"]:
+        if new_version == old_version and sorted(manifest["artifacts"], key=artifact_key) != sorted(previous["artifacts"], key=artifact_key):
             raise ValueError("This release already has different artifacts")
     tag = f"v{args.release}"
-    for artifact in manifest["artifacts"].values():
+    for artifact in manifest["artifacts"]:
         location = urlsplit(artifact["url"])
         name = location.path.rsplit("/", 1)[-1]
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in {".", ".."} or artifact["url"] != f"{DOWNLOAD}/{tag}/{name}":

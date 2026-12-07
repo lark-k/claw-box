@@ -467,8 +467,8 @@ def apply():
          .replace("import { installWindowsDirectoryInstaller }", "import { installQuantumNsis } from './quantum-nsis.mjs'\nimport { installWindowsDirectoryInstaller }", 1)
          .replace('const policy = unsigned ? undefined : resolveDesktopPolicyEnvironment(env)',
                   'const policy = unsigned || env.QUANTUM_OTA_CONFIG ? undefined : resolveDesktopPolicyEnvironment(env)')
-         .replace("url: update.publicUrl, channel: update.channel",
-                  "url: env.QUANTUM_OTA_CONFIG ? new URL('.', JSON.parse(readFileSync(env.QUANTUM_OTA_CONFIG, 'utf8')).stable).href : update.publicUrl, channel: update.channel")
+         .replace("publish: update === undefined ? null",
+                  "publish: packagesWindows && env.QUANTUM_OTA_CONFIG\n      ? [{ provider: 'generic', url: new URL('.', JSON.parse(readFileSync(env.QUANTUM_OTA_CONFIG, 'utf8')).stable).href, channel: 'latest' }]\n      : update === undefined ? null")
          .replace("if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()", "if (resolvedPlatform === 'win32' && env.QUANTUM_STANDARD_NSIS === '1') installQuantumNsis()\n  if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()")
          .replace("const policy = packagesMacOS && unsigned ? undefined", "const policy = unsigned ? undefined")
          .replace("if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()", "if (resolvedPlatform === 'win32' && env.QUANTUM_STANDARD_NSIS !== '1') installWindowsDirectoryInstaller()")
@@ -498,11 +498,19 @@ def apply():
     # Upstream's unsigned local build profile is the coherent Quantum artifact profile.
     edit('scripts/client-build-environment.ts', lambda text: text.replace("DSH_CLIENT_BUILD_PROFILE: 'local',", "DSH_CLIENT_BUILD_PROFILE: 'quantum',\n        DSH_CLIENT_TITLE: 'Quantum Harness',"))
     edit('apps/desktop/scripts/desktop-package-environment.mjs', lambda text: replace_exact(
-         text.replace("  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", "  if (options.unsigned && platform === 'win32') return { ...environment, DSH_DESKTOP_APP_ID: 'com.quantum.harness.next', DSH_DESKTOP_UNSIGNED: '1' }\n  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", 1)
+         text.replace("  const zipCompression = environment.PACKAGE_MACOS_ZIP_COMPRESSION_LEVEL", """  if (options.unsigned && platform === 'win32' && environment.DSH_PACKAGING_PRESET === undefined) {
+    return {
+      ...environment,
+      DSH_DESKTOP_APP_ID: 'com.quantum.harness.next',
+      DSH_DESKTOP_UNSIGNED: '1',
+      ...(compression ? { DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL: compression } : {}),
+    }
+  }
+  const zipCompression = environment.PACKAGE_MACOS_ZIP_COMPRESSION_LEVEL""", 1)
          .replace("if (target.platform !== 'darwin' || !options.unsigned) resolveDesktopPolicyEnvironment(environment)", "if (!options.unsigned && !environment.QUANTUM_OTA_CONFIG) resolveDesktopPolicyEnvironment(environment)"),
          '    ...settings,\n    ...(environment.DSH_DESKTOP_UPDATE_CHANNEL',
          "    ...settings,\n"
-         "    ...(platform === 'win32' && environment.QUANTUM_OTA_CONFIG ? { DSH_DESKTOP_APP_ID: 'com.quantum.harness.next' } : {}),\n"
+         "    ...(platform === 'win32' && (options.unsigned || environment.QUANTUM_OTA_CONFIG) ? { DSH_DESKTOP_APP_ID: 'com.quantum.harness.next' } : {}),\n"
          "    ...(environment.DSH_DESKTOP_UPDATE_CHANNEL",
     ))
     edit('apps/web/public/manifest.webmanifest', lambda text: text.replace('DeepSeek Harness', NAME).replace('"DSH"', '"Quantum Harness"'))

@@ -10,24 +10,24 @@ There are **seven steps** from the private source repository to the public stabl
 
 | Step | What happens |
 | --- | --- |
-| 1. Prepare the release | Select the source revision on private CNB `main`. Run repository verification. Choose a new three-part release ID, the next pilot sequence, and an expiry in UTC. Configure the protected Windows runner, signing credentials, and HTTPS feed URLs before the first build. |
+| 1. Prepare the release | Select the source revision on private CNB `main`. Run repository verification. Choose a new three-part release ID, the next pilot sequence, and an expiry in UTC. Configure the protected Windows runner, the OTA signing key, and HTTPS feed URLs before the first build. |
 | 2. Build both packages | Build the Windows x64 NSIS installer and its blockmap, generate Windows update metadata, and package the two box application services from the same source revision. |
-| 3. Sign and verify | Sign the Windows installer with Authenticode. Sign the box bundle digest and pilot manifest with the OTA key. The manifest records the release, channel, sequence, expiry, hardware and state schema, and each package’s URL, size, and SHA-256 digest. |
+| 3. Sign and verify | Sign the pilot manifest with the OTA key. The manifest records the release, channel, sequence, expiry, hardware and state schema, and each package’s URL, size, and SHA-256 digest. |
 | 4. Upload versioned assets | Upload the four versioned attachments to the separate public CNB release repository. Download and hash the public attachments to confirm they match the manifest. |
 | 5. Publish the pilot feed | Upload the signed pilot manifest to the pilot feed after the attachments are available. Read it back to confirm publication. |
 | 6. Qualify the pilot | Verify anonymous downloads from Windows and the box. Test installation and updates on real hardware with two signed releases. |
 | 7. Promote to stable | Publish a new signed stable manifest with its own sequence and expiry. It points to the exact assets tested on pilot. Verify the stable feed after publication. |
 
-For runner setup and signing credentials, see the [release runbook](../../docs/development/ota-release.md). The publishing script initializes the pinned upstream submodule when building the release. The source repository stays private, and devices retrieve the public feed and attachments over HTTPS without a CNB token.
+The publishing script initializes the pinned upstream submodule when building the release. The source repository stays private, and devices retrieve the public feed and attachments over HTTPS without a CNB token.
 
 ### Published files
 
 | File | Location and purpose |
 | --- | --- |
-| Signed Windows `.exe` | Versioned release tag such as `v1.5.0`. Run it for the initial Windows installation or manual recovery. |
+| Windows `.exe` | Versioned release tag such as `v1.5.0`. Run it for the initial Windows installation or manual recovery. |
 | Matching `.exe.blockmap` | Same versioned tag. Electron uses it for differential downloads when it has a usable installer cache. |
 | `latest.yml` | Same versioned tag. Contains Electron’s Windows update metadata for that release. Both channels can reference the same file. |
-| `ClawBox-1.5.0-rk3568.tar.gz` | Same versioned tag. Contains the `clawbox-network` and `quantum-model-gateway` application code. The signed bundle digest is carried in the manifest. |
+| `ClawBox-1.5.0-rk3568.tar.gz` | Same versioned tag. Contains the `clawbox-network` and `quantum-model-gateway` application code. The signed manifest records the bundle digest. |
 | `manifest.json` | One signed file at each channel’s feed URL. Each points to the corresponding immutable versioned attachments. |
 
 The default feed URLs are:
@@ -37,66 +37,200 @@ The default feed URLs are:
 
 If CNB’s channel URLs fail qualification, the channel manifests can use Tencent COS HTTPS. The versioned packages stay on CNB. Configure both feed URLs before packaging Windows or provisioning boxes.
 
+### Configure the release runner
+
+Use a dedicated Windows CNB runner tagged `clawbox-ota-windows` for the protected `main` branch. Install PowerShell 7.4+, Git, the .NET SDK specified by the repository, Python 3.11+ with the board and branding dependencies, and the upstream Windows packaging prerequisites. Use one runner and serialize trial publication and stable promotion.
+
+Create the public CNB repository `quantum.intelligence/claw-box-releases` with a `main` branch containing only public material. Give the runner’s `QUANTUM_CNB_RELEASE_TOKEN` release read/write access scoped to that repository. Keep the source repository private.
+
+For first-time setup, run these commands in PowerShell on the protected runner with OpenSSL installed. Replace the paths with files in a secure directory outside the checkout. The first command that invokes OpenSSL generates the Ed25519 private key. The second exports its public key.
+
+```powershell
+# Point the release job to the private key on the protected runner.
+$env:QUANTUM_OTA_SIGNING_KEY_PATH = 'C:/secure/<ota-private-key>.pem'
+# Choose where to write the public PEM for device provisioning.
+$publicKeyPath = 'C:/secure/<ota-public-key>.pem'
+# Stop if the path already holds a key used by existing devices.
+if (Test-Path -LiteralPath $env:QUANTUM_OTA_SIGNING_KEY_PATH) { throw 'A signing key already exists at this path' }
+# Generate the Ed25519 private key used to sign release manifests.
+openssl genpkey -algorithm ED25519 -out $env:QUANTUM_OTA_SIGNING_KEY_PATH
+# Stop on generation failure so the export uses a valid private key.
+if ($LASTEXITCODE -ne 0) { throw 'Could not generate the OTA signing key' }
+# Export the public key for signature verification on devices.
+openssl pkey -in $env:QUANTUM_OTA_SIGNING_KEY_PATH -pubout -out $publicKeyPath
+# Stop if the public PEM could not be exported for provisioning.
+if ($LASTEXITCODE -ne 0) { throw 'Could not export the OTA public key' }
+```
+
+Keep the private PEM on the protected runner. Transfer the public PEM to factory provisioning through a trusted process. The OTA key signs the manifest that covers the installer’s size and SHA-256 digest. The Windows installer is unsigned.
+
+Before provisioning devices, verify anonymous reads and manifest replacement at both feed URLs. If using Tencent COS, configure the runner’s `coscmd` for the feed bucket and set `QUANTUM_OTA_PILOT_FEED` and `QUANTUM_OTA_STABLE_FEED` to its public HTTPS `pilot/manifest.json` and `stable/manifest.json` URLs before building the first installer. Windows chooses the embedded URL according to the paired box’s channel.
+
+### Prepare the source revision
+
+Run in PowerShell 7.4+ from the repository root on Windows. Continue after the verification command succeeds.
+
+```powershell
+# Run the repository build and test checks before publishing.
+pwsh -NoProfile -File scripts/ci/Verify.ps1
+# Stop this step if verification fails.
+if ($LASTEXITCODE -ne 0) { throw 'Repository verification failed' }
+```
+
 ### Upload and promote
 
-On the private CNB repository’s `main` branch, select **Publish OTA pilot** and enter the release ID, pilot sequence, and UTC expiry. The job uploads the four versioned assets before publishing the pilot manifest. If the upload stops partway through, retain the original signed output directory and follow the [resume procedure](../../docs/development/ota-release.md#publish-and-qualify-the-pilot).
+On the private CNB repository’s `main` branch, use **Publish OTA pilot** with the release version, pilot sequence, and UTC expiry. The equivalent command below runs the same job from the repository root on the protected Windows runner. Use the [runner setup above](#configure-the-release-runner). Replace the private-key path and use the scoped publishing token from protected configuration. Use a new three-part version, a sequence greater than the previous pilot sequence, and a future UTC expiry in `YYYY-MM-DDTHH:mm:ssZ` form.
 
-After pilot acceptance, select **Promote OTA to stable** and enter the tested release ID, the next stable sequence, and its UTC expiry. Promotion verifies the pilot manifest and public assets, then publishes the stable manifest. Keep earlier release attachments available for manual recovery and differential updates.
+```powershell
+# Tell the publisher which private key to use for the manifest.
+$env:QUANTUM_OTA_SIGNING_KEY_PATH = 'C:/secure/<ota-private-key>.pem'
+# Reuse the runner’s token if it is already configured.
+if (-not $env:QUANTUM_CNB_RELEASE_TOKEN) {
+    # Read a publishing token without displaying it on screen.
+    $env:QUANTUM_CNB_RELEASE_TOKEN = Read-Host 'CNB release token' -MaskInput
+}
+# Assign the three-part version shared by the Windows and box packages.
+$releaseVersion = '<release-version>'
+# Set the next pilot sequence so clients can reject older manifests.
+$pilotSequence = [long]'<pilot-sequence>'
+# Set the UTC time after which devices reject this manifest.
+$pilotExpiry = '<pilot-expiry-utc>'
+# Build and verify the release, then publish the artifacts before the pilot manifest.
+./scripts/release/Invoke-OtaRelease.ps1 -Channel Pilot -Version $releaseVersion -Sequence $pilotSequence -Expires $pilotExpiry
+```
+
+The job prints its output directory under `artifacts/releases/ota/`. It publishes the four versioned files before the manifest. If publication is interrupted, run the following on the same runner with the original signed manifest and adjacent files. Use the same runner setup and release version. Retain the signed release manifest for manual verification after the channel advances. Use format-2 manifests for initial provisioning, publication, and retries.
+
+```powershell
+# Resume with the original signed manifest and files to keep the published bytes identical.
+./scripts/release/Invoke-OtaRelease.ps1 -Channel Pilot -Version $releaseVersion -ResumePilotManifest 'C:/<release-output>/pilot-manifest.json'
+```
+
+After the pilot passes on real hardware, use **Promote OTA to stable** on CNB, or run the following from the same protected runner. Use the qualified release version, the next sequence for the stable channel, and a future UTC expiry. Then verify the stable feed.
+
+```powershell
+# Set the next sequence for the stable channel.
+$stableSequence = [long]'<stable-sequence>'
+# Set the UTC expiry for the stable manifest.
+$stableExpiry = '<stable-expiry-utc>'
+# Verify the tested artifacts and publish a stable manifest pointing to them.
+./scripts/release/Invoke-OtaRelease.ps1 -Channel Stable -Version $releaseVersion -Sequence $stableSequence -Expires $stableExpiry
+```
 
 ### Verify the feed
 
-1. From Windows and the box, open the expected channel’s HTTPS endpoint without credentials. Confirm it resolves to the intended release and that every versioned attachment downloads without credentials.
-2. From the repository root on a machine with Python and the board dependencies, run the following check. Use the trusted OTA public PEM from provisioning and supply the channel, expected version, and publication sequence. Repeat for stable after promotion.
+The [example manifest](README.md#example-manifest) shows the four SHA-256 digests and one OTA signature. Run from the repository root with Python and `cryptography` available. Obtain the public PEM through a separate trusted channel. Set the version and sequence to the values recorded by the release operator. The command needs no CNB token and prints four `Verified` lines for the current Windows and RK3568 release.
 
-   ```sh
-   export OTA_FEED='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json'
-   export OTA_CHANNEL='pilot'
-   export OTA_VERSION='1.5.0'
-   export OTA_SEQUENCE='1'
-   export OTA_KEY='/path/to/clawbox-release-key.pem'
+On Windows, use PowerShell. For stable, set the stable URL, channel, and sequence.
 
-   PYTHONPATH=src/ClawBox.Board.Ota python3 -B - <<'PY'
-   import os
-   from pathlib import Path
+```powershell
+# Select the public feed to ask for the signed manifest.
+$feed = 'https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json'
+# Record the independently obtained public key and the expected channel, version, and sequence.
+$verify = @{
+    key = 'C:/<trusted-path>/clawbox-release-key.pem'
+    channel = 'pilot'
+    version = '<release-version>'
+    sequence = '<pilot-sequence>'
+}
+# Build the reusable argument list for feed and local installer verification.
+$verifyArgs = @('--key', $verify.key, '--channel', $verify.channel, '--version', $verify.version, '--sequence', $verify.sequence)
+# Verify the manifest signature and compare every public artifact with its signed size and hash.
+python -B scripts/release/verify-ota-release.py --feed $feed @verifyArgs
+# Stop if any manifest or download check fails.
+if ($LASTEXITCODE -ne 0) { throw 'OTA verification failed' }
+```
 
-   from cryptography.hazmat.primitives.serialization import load_pem_public_key
-   from release import MAX_MANIFEST, fetch, read_manifest, verify_artifact
+On the box, use a Linux shell. Replace the channel, feed URL, and sequence when verifying stable. Keep these shell variables for provisioning.
 
-   key = load_pem_public_key(Path(os.environ["OTA_KEY"]).read_bytes())
-   with fetch(os.environ["OTA_FEED"]) as response:
-       manifest = read_manifest(response.read(MAX_MANIFEST + 1), key, os.environ["OTA_CHANNEL"])
-   if manifest["release"] != os.environ["OTA_VERSION"] or manifest["sequence"] != int(os.environ["OTA_SEQUENCE"]):
-       raise SystemExit("Unexpected release or publication sequence")
-   for name, artifact in manifest["artifacts"].items():
-       with fetch(artifact["url"]) as source, open(os.devnull, "wb") as sink:
-           verify_artifact(source, sink, artifact)
-       print(f"Verified {name}")
-   PY
-   ```
+```sh
+# Select the public feed to verify.
+feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json'
+# Set the channel the signed manifest must identify.
+channel='pilot'
+# Set the release version supplied by the operator.
+release_version='<release-version>'
+# Set the expected sequence to catch an older or unexpected feed entry.
+sequence='<pilot-sequence>'
+# Point to the trusted public PEM obtained separately from the release.
+public_key='/path/to/clawbox-release-key.pem'
+# Verify the signed manifest and its public artifacts from the box.
+python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
+  --key "$public_key" --channel "$channel" --version "$release_version" --sequence "$sequence"
+```
 
-3. On Windows, verify the downloaded installer’s Authenticode status and compare the certificate subject with the expected release publisher.
+To verify a saved manifest and its public attachments, use `--manifest <path-to-manifest.json>` in place of `--feed`. Then follow the [pilot qualification checklist](#qualify-the-pilot-and-inspect-failures).
 
-   ```powershell
-   $signature = Get-AuthenticodeSignature -LiteralPath 'C:\path\to\installer.exe'
-   if ($signature.Status -ne 'Valid') { throw "Invalid installer signature ($($signature.Status))" }
-   $signature.SignerCertificate.Subject
-   ```
+### Verify a Windows installer before manual installation
 
-4. On the pilot hardware, test Windows-only, box-only, and combined updates. Check BLE pairing, Wi-Fi setup, model discovery, and a streaming chat. Test a cached differential download and the full-installer fallback, a second paired PC with an older release, a dropped connection, and rollback after a failed start or power interruption. Use the [pilot checklist](../../docs/development/ota-release.md#publish-and-qualify-the-pilot).
+First-time installation, legacy migration, and manual recovery require this check before running the installer. In-app OTA performs the check automatically. The Windows installer does not enforce it.
+
+In PowerShell from the source checkout, reuse `$feed` and `$verifyArgs` set above. Use the exact installer filename from the versioned release attachment. For recovery after the channel advances, skip the manifest download and set `$manifestPath` to the matching, unexpired signed manifest retained by the operator. The command selects `windows-x64/installer` and prints `Verified windows-x64/installer` before launching. Windows may warn about or block the unsigned installer.
+
+```powershell
+# Create an isolated temporary folder for this installation’s downloads.
+$stageDir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('clawbox-ota-' + [guid]::NewGuid()))
+# Choose where to save the manifest used to verify the installer.
+$manifestPath = Join-Path $stageDir.FullName 'manifest.json'
+# Set the local destination using the exact release attachment name.
+$installer = Join-Path $stageDir.FullName '<versioned-installer-filename>.exe'
+# Set the HTTPS URL for the versioned installer attachment.
+$installerUrl = 'https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v<release-version>/<versioned-installer-filename>.exe'
+# Download the manifest, allowing only HTTPS even after redirects.
+curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output $manifestPath $feed
+# Stop if the manifest download failed so verification has a complete file.
+if ($LASTEXITCODE -ne 0) { throw 'Could not download the release manifest' }
+# Download the Windows installer over HTTPS for local verification.
+curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output $installer $installerUrl
+# Stop if the installer download failed.
+if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows installer' }
+# Verify the manifest signature and compare the local installer with its signed size and hash.
+python -B scripts/release/verify-ota-release.py --manifest $manifestPath --installer $installer @verifyArgs
+# Block installer launch if verification fails.
+if ($LASTEXITCODE -ne 0) { throw 'Do not run the installer: OTA verification failed' }
+# Launch the verified installer and wait for it to exit before pairing.
+Start-Process -FilePath $installer -Wait
+```
 
 ## Install on a fresh PC and box
 
 1. **Choose a channel and release.** Use a qualified stable release for regular use or a pilot release on test devices. Obtain the signed manifest, matching box bundle and Windows installer, the trusted OTA public key, and a private model gateway configuration.
-2. **Provision the box once.** Start with a clean, supported RK3568 image and a correct system clock. Run the bootstrap from the source checkout on the box. The example uses pilot. For stable, use the stable manifest and URL and pass `--channel stable`.
+2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux feed verification variables above. Use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts both services. The status command should print `active` twice.
 
    ```sh
-   sudo python3 -B scripts/board/bootstrap-ota.py --channel pilot \
-     --feed 'https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json' \
-     --manifest /path/to/manifest.json --bundle /path/to/ClawBox-1.5.0-rk3568.tar.gz \
-     --key /path/to/clawbox-release-key.pem --gateway-config /path/to/private-model-gateway.json
+   # Stop on an error so a failed download or check blocks provisioning.
+   set -e
+   # Create a temporary directory for the manifest and box bundle.
+   board_stage=$(mktemp -d)
+   # Build the bundle filename for the chosen release.
+   bundle="ClawBox-$release_version-rk3568.tar.gz"
+   # Point to the public attachment directory for that exact version.
+   artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
+   # Point to the operator’s private model gateway configuration.
+   gateway_config='/path/to/private-model-gateway.json'
+   # Save the channel manifest locally over HTTPS so it can be verified before use.
+   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+     --output "$board_stage/manifest.json" "$feed"
+   # Download the matching RK3568 bundle into the same directory.
+   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+     --output "$board_stage/$bundle" "$artifact_base/$bundle"
+   # Verify the target release and compare the local bundle with the signed size and digest.
+   python3 -B scripts/release/verify-ota-release.py --manifest "$board_stage/manifest.json" \
+     --key "$public_key" --channel "$channel" --version "$release_version" --sequence "$sequence" \
+     --bundle "$board_stage/$bundle"
+   # Install the verified bundle as root and configure the feed, trust key, and gateway.
+   sudo python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
+     --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
+     --key "$public_key" --gateway-config "$gateway_config"
+   # Confirm the networking and pairing service is active.
+   systemctl is-active clawbox-network.service
+   # Confirm the model gateway service is active.
+   systemctl is-active quantum-model-gateway.service
+   # Read recent service logs from this boot to check for startup errors.
+   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -b --no-pager -n 80
    ```
 
-3. **Install on Windows.** Verify and run the signed installer for the same release ID. In Quantum Harness, open **More → Connect box**. Pair over Ethernet or Bluetooth, complete Wi-Fi setup if needed, then check model discovery and a streaming chat.
+3. **Install on Windows.** Follow the [manual installer verification procedure](#verify-a-windows-installer-before-manual-installation), then run it. In Quantum Harness, open **More → Connect box**. Pair over Ethernet or Bluetooth, complete Wi-Fi setup if needed, then check model discovery and a streaming chat.
 4. **Use OTA for later releases.** While connected to the box, open **More → Connect box → Application updates**, select **Check for updates**, and then **Install update** if an eligible release is offered. Keep the desktop open to follow progress.
 
 ## Move an existing installation onto OTA
@@ -105,11 +239,28 @@ A legacy installation needs a one-time manual cutover. The current box bootstrap
 
 1. **Back up the old setup.** Keep a restorable image of the legacy box and a secure backup of its gateway configuration, SSH identity, pairing records, and network settings. Back up Windows application data and workspaces before replacing the desktop app. Treat those backups as recovery material. The current bootstrap does not import legacy state.
 2. **Provision a clean box image.** Use a replacement box or reimage the existing box after saving the recovery image. Apply the same one-time bootstrap described above. Supply the required gateway configuration through `--gateway-config`, then plan to pair the PCs again. The old box scripts and OTA bootstrap manage different layouts.
-3. **Install the matching signed Windows installer manually.** For an existing Quantum Harness Next installation with the same installer identity, use the signed package’s over-install path after closing the app. Keep the backups until you have verified the result. The older WPF desktop uses a separate installation identity and has no automatic data migration to Quantum Harness Next. See [Windows installation and upgrade notes](../../docs/development/harness-next.md).
+3. **Install the matching Windows installer manually.** For an existing Quantum Harness Next installation with the same installer identity, use the package’s over-install path after verifying it against the signed manifest and closing the app. Keep the backups until you have verified the result. The older WPF desktop uses a separate installation identity and has no automatic data migration to Quantum Harness Next. See [Windows installation and upgrade notes](../../docs/development/harness-next.md).
 4. **Pair and validate.** Connect each PC to the provisioned box and confirm both use the same release ID. Verify model discovery and a streaming chat before relying on in-app updates for subsequent releases.
 
 ## What happens during an update
 
 An in-app update begins from a paired PC with a live connection to the box. When both devices need an update, Windows downloads and verifies its installer first. The box then stages and installs its bundle, checks its services, and rolls back if activation fails. Windows installs only after the box reports success and is healthy on the target release. If either device is ahead of the channel, the app stops and shows the installed and offered release IDs.
 
-Other paired PCs may temporarily lose access because normal use requires matching releases. If a PC cannot connect and read the box version, get that version from the initiating PC or the operator and run its matching signed Windows installer manually. For rollback and operator recovery, see the [release runbook](../../docs/development/ota-release.md#promote-and-recover) and [OTA policy](README.md).
+Other paired PCs may temporarily lose access because normal use requires matching releases. If a PC cannot connect and read the box version, get that version from the initiating PC or the operator and verify its matching Windows installer against the signed manifest and run it manually. For rollback and operator recovery, see the [pilot qualification and failure checks](#qualify-the-pilot-and-inspect-failures) and [OTA policy](README.md).
+
+### Qualify the pilot and inspect failures
+
+- Verify the initial Windows installer against its signed manifest, install it on two PCs, and pair both with the box. Publish a newer pilot and test Windows-only, box-only, and coordinated updates.
+- Verify BLE discovery and pairing, Wi-Fi setup, model discovery, and streaming. Check temporary loss of access on the second PC and reconnect during activation.
+- Test differential downloads with a cached installer and HTTP byte ranges, plus the full-installer fallback. Confirm that a feed behind either installed release offers no update. Test rollback after a failed start or power interruption.
+
+If activation fails, inspect the recorded status and both application services. A failed rollback requires operator recovery before another OTA starts. Debian images, kernels, and drivers follow separate maintenance procedures.
+
+After triggering the update in the desktop application, run these commands in the box’s Linux shell. The status file shows the latest update result. The journal shows update, startup, and recovery messages.
+
+```sh
+# Read the stored update result to see the target version and latest phase.
+sudo cat /var/lib/clawbox-ota/status.json
+# Read the updater and service logs from this boot to diagnose activation or rollback failures.
+sudo journalctl -u clawbox-ota.service -u clawbox-network.service -u quantum-model-gateway.service -b --no-pager -n 100
+```

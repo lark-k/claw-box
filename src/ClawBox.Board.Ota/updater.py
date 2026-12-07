@@ -15,7 +15,7 @@ import time
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from release import MAX_MANIFEST, checkpoint_path, fetch, read_manifest, verify_artifact, version
+from release import BOARD_ARTIFACT, MAX_MANIFEST, checkpoint_path, fetch, read_manifest, select_artifact, verify_artifact, version
 
 
 APP = Path("/opt/clawbox-ota")
@@ -155,7 +155,7 @@ class Updater:
         write_json(checkpoint, {"sequence": manifest["sequence"], "digest": digest})
         if manifest["release"] != target or version(target) <= version(self.installed()):
             raise ValueError("Selected release is no longer an eligible upgrade")
-        return manifest["artifacts"]["box_bundle"]
+        return select_artifact(manifest, *BOARD_ARTIFACT)
 
     def switch(self, target):
         version(target)

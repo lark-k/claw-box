@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import sys
 import tarfile
@@ -13,10 +14,10 @@ from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/ClawBox.Board.Ota"))
-from release import BUNDLE_CONTEXT, MANIFEST_CONTEXT, checkpoint_path, read_manifest, verify_artifact
+from release import MANIFEST_CONTEXT, RELEASE_ARTIFACTS, checkpoint_path, read_manifest, verify_artifact
 from service import Authority, PROOF
 from updater import Updater, unpack
 
@@ -25,6 +26,19 @@ publishing_spec = importlib.util.spec_from_file_location(
 )
 publishing = importlib.util.module_from_spec(publishing_spec)
 publishing_spec.loader.exec_module(publishing)
+prepare_spec = importlib.util.spec_from_file_location(
+    "ota_prepare", Path(__file__).resolve().parents[2] / "scripts/release/prepare-ota-release.py",
+)
+prepare = importlib.util.module_from_spec(prepare_spec)
+prepare_spec.loader.exec_module(prepare)
+
+
+RELEASE_FILES = {
+    "installer": ("windows-x64", "installer"),
+    "blockmap": ("windows-x64", "blockmap"),
+    "windows_metadata": ("windows-x64", "update_metadata"),
+    "box_bundle": ("rk3568", "bundle"),
+}
 
 
 def encoded(data):
@@ -37,15 +51,13 @@ class ReleaseTests(unittest.TestCase):
         self.digest = hashlib.sha256(b"package").hexdigest()
         artifact = {"url": "https://example.test/releases/v1.2.0/file", "sha256": self.digest, "size": 7}
         self.release = {
-            "format": 1, "channel": "pilot", "sequence": 1, "expires": "2099-12-31T00:00:00Z",
+            "format": 2, "channel": "pilot", "sequence": 1, "expires": "2099-12-31T00:00:00Z",
             "release": "1.2.0", "hardware": "rk3568", "state_schema": 1,
-            "artifacts": dict.fromkeys(("installer", "blockmap", "windows_metadata"), artifact) | {
-                "box_bundle": dict(artifact, signature=encoded(self.key.sign(BUNDLE_CONTEXT + bytes.fromhex(self.digest)))),
-            },
+            "artifacts": [dict(artifact, target=target, role=role) for target, role in RELEASE_FILES.values()],
         }
 
-    def envelope(self):
-        payload = json.dumps(self.release).encode()
+    def envelope(self, release=None):
+        payload = json.dumps(release if release is not None else self.release).encode()
         return json.dumps({"payload": encoded(payload), "signature": encoded(self.key.sign(MANIFEST_CONTEXT + payload))}).encode()
 
     def test_signed_manifest_is_channel_and_expiry_bound(self):
@@ -58,10 +70,81 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_manifest(self.envelope(), self.key.public_key(), "pilot")
 
-    def test_wrong_box_digest_fails_even_with_a_valid_manifest_signature(self):
-        self.release["artifacts"]["box_bundle"]["sha256"] = "a" * 64
+    def test_manifest_rejects_unsupported_formats(self):
+        for manifest_format in (1, 3):
+            with self.subTest(manifest_format=manifest_format):
+                with self.assertRaisesRegex(ValueError, "Unsupported manifest format"):
+                    read_manifest(self.envelope(dict(self.release, format=manifest_format)), self.key.public_key(), "pilot")
+
+    def test_stable_promotion_retains_artifacts_and_signs_new_metadata(self):
+        for artifact in self.release["artifacts"]:
+            artifact["url"] = f"{publishing.DOWNLOAD}/v1.2.0/{artifact['role']}"
+        stable = publishing.sign_stable(self.release, 2, self.release["expires"], self.key)
+        result = read_manifest(stable, self.key.public_key(), "stable")
+        self.assertEqual(result, dict(self.release, channel="stable", sequence=2))
+        previous = self.envelope(dict(result, sequence=1, artifacts=list(reversed(result["artifacts"]))))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            key = root / "test.pem"
+            key.write_bytes(self.key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+            args = SimpleNamespace(key=key, release="1.2.0", workspace=root, pilot_manifest=None,
+                                   sequence=2, expires=self.release["expires"],
+                                   pilot_feed=f"{publishing.DOWNLOAD}/ota-pilot/manifest.json",
+                                   stable_feed=f"{publishing.DOWNLOAD}/ota-stable/manifest.json")
+            with (patch.object(publishing, "read_feed", side_effect=[self.envelope(), previous, stable]),
+                  patch.object(publishing, "verify_public", return_value=True),
+                  patch.object(publishing, "release_id", return_value="stable"),
+                  patch.object(publishing, "upload") as upload):
+                publishing.publish(args)
+            upload.assert_called_once_with("stable", root / "manifest.json", overwrite=True)
+            self.assertEqual((root / "manifest.json").read_bytes(), stable)
+
+    def test_artifact_selection_rejects_duplicates_missing_roles_and_tampering(self):
+        assets = self.release["artifacts"]
+        mac = dict(assets[0], target="macos-arm64")
+        self.assertEqual(read_manifest(self.envelope(dict(self.release, artifacts=[mac, *assets])),
+                                       self.key.public_key(), "pilot", required=RELEASE_ARTIFACTS)["artifacts"][0], mac)
+        for malformed in ([*assets, assets[0]], assets[:-1]):
+            with self.assertRaises(ValueError):
+                read_manifest(self.envelope(dict(self.release, artifacts=malformed)), self.key.public_key(), "pilot")
+        body = json.loads(self.envelope())
+        payload = json.loads(base64.b64decode(body["payload"]))
+        payload["artifacts"][0]["sha256"] = "a" * 64
+        body["payload"] = encoded(json.dumps(payload).encode())
         with self.assertRaises(InvalidSignature):
-            read_manifest(self.envelope(), self.key.public_key(), "pilot")
+            read_manifest(json.dumps(body).encode(), self.key.public_key(), "pilot")
+
+    def test_new_pilot_manifest_signs_four_artifact_digests_with_one_signature(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            key = root / "test.pem"
+            key.write_bytes(self.key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+            paths = {name: root / name for name in RELEASE_FILES}
+            for name, path in paths.items():
+                path.write_bytes(name.encode())
+            output = root / "manifest.json"
+            prepare.sign_manifest(SimpleNamespace(
+                key=key, release="1.2.0", channel="pilot", sequence=1, expires=self.release["expires"],
+                artifact_base="https://example.test/releases/v1.2.0", output=output, **paths,
+            ))
+            manifest = read_manifest(output.read_bytes(), self.key.public_key(), "pilot")
+            self.assertEqual(manifest["format"], 2)
+            self.assertEqual(len(manifest["artifacts"]), len(paths))
+            for name, artifact in zip(paths, manifest["artifacts"], strict=True):
+                self.assertEqual(set(artifact), {"target", "role", "url", "size", "sha256"})
+                self.assertEqual((artifact["target"], artifact["role"]), RELEASE_FILES[name])
+                self.assertEqual(artifact["sha256"], hashlib.sha256(name.encode()).hexdigest())
+            self.assertEqual(set(json.loads(output.read_bytes())), {"payload", "signature"})
+            public = root / "public.pem"
+            public.write_bytes(self.key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
+            command = [sys.executable, "-B", str(Path(prepare.__file__).with_name("verify-ota-release.py")),
+                       "--manifest", str(output), "--key", str(public), "--channel", "pilot", "--version", "1.2.0",
+                       "--sequence", "1", "--installer", str(paths["installer"])]
+            self.assertIn("Verified windows-x64/installer", subprocess.check_output(command, text=True))
+            paths["installer"].write_bytes(b"Installer")
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            bundle_command = [*command[:-2], "--bundle", str(paths["box_bundle"])]
+            self.assertIn("Verified rk3568/bundle", subprocess.check_output(bundle_command, text=True))
 
     def test_stable_publication_sequence_is_independent_of_pilot(self):
         with tempfile.TemporaryDirectory() as work:
@@ -80,7 +163,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_digest_and_size_are_verified(self):
         output = io.BytesIO()
-        artifact = self.release["artifacts"]["installer"]
+        artifact = self.release["artifacts"][0]
         verify_artifact(io.BytesIO(b"package"), output, artifact)
         self.assertEqual(output.getvalue(), b"package")
         for data in (b"wrong!!", b"packag", b"packages"):
@@ -90,8 +173,8 @@ class ReleaseTests(unittest.TestCase):
     def test_pilot_retry_reuses_uploaded_artifacts_and_publishes_feed_last(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            for name, artifact in self.release["artifacts"].items():
-                self.release["artifacts"][name] = dict(artifact, url=f"{publishing.DOWNLOAD}/v1.2.0/{name}")
+            for name, artifact in zip(RELEASE_FILES, self.release["artifacts"], strict=True):
+                artifact["url"] = f"{publishing.DOWNLOAD}/v1.2.0/{name}"
                 (root / name).write_bytes(b"package")
             envelope = self.envelope()
             manifest = root / "pilot.json"
