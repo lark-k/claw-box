@@ -248,14 +248,166 @@ if ($LASTEXITCODE -ne 0) { throw 'OTA installer verification failed' }
 3. **在 Windows 上安装。** 打开发布或运维人员提供的官方下载链接，下载与盒子版本一致的 Windows `.exe` 安装包，双击运行。
 4. **连接盒子并使用 OTA。** 安装完成后，在 Quantum Harness 中打开 **更多 → 连接盒子**，通过以太网或蓝牙配对，按需完成 Wi-Fi 配置，然后检查模型发现和流式对话。后续升级时，打开 **更多 → 连接盒子 → 应用更新**，选择 **检查更新**。如果有符合条件的版本，再选择 **安装更新**。保持桌面应用打开以查看进度。
 
-## 将现有安装切换到 OTA
+## 在已安装的设备上重新部署
 
-旧安装需要执行一次手动切换。当前盒子初始配置脚本要求使用干净镜像，并会拒绝已有应用路径或服务单元。用旧脚本安装的盒子当前没有受支持的原地迁移方式。
+### 部署新版
 
-1. **备份旧环境。** 保留可用于恢复的旧盒子镜像，并安全备份网关配置、SSH 身份、配对记录和网络设置。替换桌面应用之前，备份 Windows 应用数据和工作区。将这些备份用于恢复。当前初始配置脚本不会导入旧状态。
-2. **配置干净的盒子镜像。** 使用替代盒子，或在保存恢复镜像后重新刷写现有盒子。按上文执行相同的一次性初始配置，通过 `--gateway-config` 提供所需的网关配置，并准备重新配对电脑。旧盒子脚本和 OTA 初始配置脚本管理不同的文件目录结构。
-3. **手动安装匹配的 Windows 安装包。** 如果已安装的 Quantum Harness Next 与安装包使用同一安装标识，请使用发布或运维人员已验证并提供的安装包。退出应用后执行覆盖安装。验证通过前保留备份。较早的 WPF 桌面端使用独立的安装标识，应用数据不会自动迁移到 Quantum Harness Next。[Windows 安装和更新说明](../development/harness-next.md)
-4. **配对并验证。** 将每台电脑连接到已配置的盒子，确认两端使用相同的发布版本号。在后续版本使用应用内更新前，验证模型发现和流式对话。
+在盒子本地控制台操作，使用与 OTA 发布版本匹配的源码检出目录。以下命令适用于两个旧应用服务均已启用且正在运行的盒子。迁移会保留操作系统、SSH 主机密钥和 NetworkManager 的 Wi-Fi 配置。开始前先保存可恢复的磁盘镜像。如果操作系统缺少所需的驱动或依赖，请使用干净镜像。此流程尚未在实体盒子上验证。
+
+1. **准备并验证签名发布包。** 将源码检出到旧应用目录之外，在仓库根目录运行 `sudo bash`，进入管理员 Bash。填入发布人员提供的稳定版版本号和序号，并将可信公钥放在旧应用目录之外。命令会将现有网关配置复制到私有下载目录。如果运维人员提供了新配置，请修改 `gateway_config`。以下两段命令在同一个终端执行，每段成功后再继续。
+
+   ```bash
+   # 设置稳定更新源、预期版本和序号，以及本地公钥和网关配置路径。
+   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
+   release_version='<release-version>'
+   sequence='<stable-sequence>'
+   public_key='/path/to/clawbox-release-key.pem'
+   gateway_config='/var/lib/quantum-harness/model-gateway.json'
+   # 根据版本生成盒子包文件名和下载地址。
+   bundle="ClawBox-$release_version-rk3568.tar.gz"
+   artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
+   # 创建私有目录保存下载文件。
+   stage=$(mktemp -d /root/clawbox-ota-stage.XXXXXX)
+   (
+     # 任一检查或下载失败时立即停止准备。
+     set -e
+     # 确认私有下载目录已经创建。
+     test -d "$stage"
+     # 在停止旧服务前检查硬件和 Python 依赖。
+     grep -aqzFx 'rockchip,rk3568' /proc/device-tree/compatible
+     /usr/bin/python3 -B -c 'import dbus, gi, cryptography'
+     # 确认公钥、网关配置和现有 SSH 主机密钥可读。
+     test -r "$public_key"
+     test -r "$gateway_config"
+     test -r /etc/ssh/ssh_host_ed25519_key
+     # 移动旧目录前，先复制网关配置供初始配置使用。
+     install -m 600 -- "$gateway_config" "$stage/model-gateway.json"
+     # 通过 HTTPS 下载稳定清单和该版本的盒子包。
+     curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/manifest.json" "$feed"
+     curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/$bundle" "$artifact_base/$bundle"
+     # 验证清单签名，并按清单校验本地盒子包。
+     /usr/bin/python3 -B scripts/release/verify-ota-release.py --manifest "$stage/manifest.json" \
+       --key "$public_key" --channel stable --version "$release_version" \
+       --sequence "$sequence" --bundle "$stage/$bundle"
+   )
+   ```
+
+2. **备份旧安装并执行 OTA 初始配置。** 记下输出的备份路径。如果输出路径后有命令失败，使用下方的回滚命令。迁移会保留管理员 SSH 密钥，并清理旧的 ClawBox 配对条目，以便电脑重新配对。
+
+   ```bash
+   (
+     # 出错时停止，并限制备份文件的访问权限。
+     set -e
+     umask 077
+     # 确认两个旧服务已启用且正在运行，并确认尚未配置 OTA。
+     for unit in clawbox-network.service quantum-model-gateway.service; do
+       test "$(systemctl is-enabled "$unit")" = enabled
+       systemctl is-active --quiet "$unit"
+     done
+     for path in /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
+       /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service; do
+       test ! -e "$path" && test ! -L "$path" || exit 1
+     done
+     # 创建私有备份目录，并记录旧安装使用的路径。
+     backup=$(mktemp -d /root/clawbox-pre-ota.XXXXXX)
+     printf '%s\n' /opt/clawbox-network /opt/quantum-harness \
+       /var/lib/clawbox-network /var/lib/quantum-harness \
+       /etc/systemd/system/clawbox-network.service \
+       /etc/systemd/system/quantum-model-gateway.service \
+       /etc/avahi/services/clawbox.service > "$backup/legacy-paths"
+     printf 'Migration backup: %s\n' "$backup"
+     # 先停止并禁用旧服务，再移动其文件。
+     systemctl disable --now clawbox-network.service quantum-model-gateway.service
+     while IFS= read -r path; do
+       if [ -e "$path" ] || [ -L "$path" ]; then
+         mkdir -p "$backup/old$(dirname "$path")"
+         mv -- "$path" "$backup/old$path"
+       fi
+     done < "$backup/legacy-paths"
+     # 备份 authorized_keys，仅移除 ClawBox 的受限配对密钥，保留其余条目。
+     keys=/root/.ssh/authorized_keys
+     if [ -e "$keys" ] || [ -L "$keys" ]; then
+       test -f "$keys" && test ! -L "$keys" || exit 1
+       cp -p -- "$keys" "$backup/authorized_keys"
+       tmp_keys=$(mktemp /root/.ssh/authorized_keys.ota.XXXXXX)
+       awk '!(/command="\/bin\/false"/ && /no-pty/ && / ssh-ed25519 [A-Za-z0-9+\/=]+ clawbox-reverse-tunnel$/)' \
+         "$keys" > "$tmp_keys"
+       mv -- "$tmp_keys" "$keys"
+     else
+       touch "$backup/no-authorized-keys"
+     fi
+     # 记录开始初始配置的时点，供回滚区分新旧文件。
+     touch "$backup/bootstrap-started"
+     # 安装已验证的发布包和 OTA 服务，并配置更新源及验签公钥。
+     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel stable --feed "$feed" \
+       --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
+       --key "$public_key" --gateway-config "$stage/model-gateway.json"
+     # 检查应用服务和按需更新服务是否运行。
+     systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
+     # 重新配对电脑前查看启动日志。
+     journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 100
+   )
+   ```
+
+3. **安装匹配的 Windows 版本并验证。** 备份 Windows 应用数据和工作区。从发布或运维人员提供的官方链接下载 `.exe` 并双击运行。覆盖安装同一安装标识的 Quantum Harness Next 时，先退出应用。较早的 WPF 应用使用独立安装标识，应用数据不会自动迁移。重新配对电脑，确认桌面端和盒子的版本一致，并测试模型发现和流式对话。验证通过前保留备份。[Windows 安装和更新说明](../development/harness-next.md)
+
+### 新版部署失败后恢复旧安装
+
+在盒子本地控制台的管理员 Bash 中运行。将 `backup` 设为迁移时输出的完整路径。命令会保留 OTA 文件供排查，恢复旧文件和 SSH 授权，然后启动旧服务。此命令块执行一次。如果中途出错，保留备份并使用磁盘镜像恢复，或检查当前文件状态后再重试。
+
+```bash
+(
+  # 出错时立即停止，避免恢复不完整时启动旧服务。
+  set -eo pipefail
+  umask 077
+  backup='/root/clawbox-pre-ota.REPLACE_ME'
+  # 确认备份目录中保存了迁移路径清单。
+  test -f "$backup/legacy-paths"
+  if [ -f "$backup/bootstrap-started" ]; then
+    # 移动服务单元前先停止新服务并禁用开机 OTA 恢复。
+    for unit in clawbox-ota.service clawbox-ota-recover.service clawbox-network.service quantum-model-gateway.service; do
+      if [ -e "/etc/systemd/system/$unit" ]; then
+        systemctl disable --now "$unit"
+      fi
+    done
+    # 移走新安装的文件，保留相关资料供故障排查。
+    {
+      cat "$backup/legacy-paths"
+      printf '%s\n' /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
+        /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service
+    } | while IFS= read -r path; do
+      if [ -e "$path" ] || [ -L "$path" ]; then
+        mkdir -p "$backup/ota$(dirname "$path")"
+        mv -- "$path" "$backup/ota$path"
+      fi
+    done
+  fi
+  # 还原已移动的旧文件，也适用于切换中途停止的情况。
+  while IFS= read -r path; do
+    if [ -e "$backup/old$path" ] || [ -L "$backup/old$path" ]; then
+      mkdir -p "$(dirname "$path")"
+      mv -- "$backup/old$path" "$path"
+    fi
+  done < "$backup/legacy-paths"
+  # 保存当前 authorized_keys，并恢复迁移前的文件（如果存在）。
+  keys=/root/.ssh/authorized_keys
+  if [ -f "$backup/authorized_keys" ] || [ -f "$backup/no-authorized-keys" ]; then
+    if [ -e "$keys" ] || [ -L "$keys" ]; then
+      mv -- "$keys" "$backup/ota-authorized_keys"
+    fi
+    if [ -f "$backup/authorized_keys" ]; then
+      cp -p -- "$backup/authorized_keys" "$keys"
+    fi
+  fi
+  # 重新载入 systemd 和发现服务，再启动并检查旧应用服务。
+  systemctl daemon-reload
+  systemctl reload-or-restart avahi-daemon.service
+  systemctl enable --now clawbox-network.service quantum-model-gateway.service
+  systemctl is-active clawbox-network.service quantum-model-gateway.service
+)
+```
+
+如需使用干净镜像切换，请恢复或烧录受支持的 RK3568 镜像，再按[在新电脑和盒子上安装](#在新电脑和盒子上安装)操作。验证新安装前保留旧磁盘镜像。
 
 ## 更新时会发生什么
 

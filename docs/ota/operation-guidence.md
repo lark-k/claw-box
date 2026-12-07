@@ -246,14 +246,166 @@ if ($LASTEXITCODE -ne 0) { throw 'OTA installer verification failed' }
 3. **Install on Windows.** Open the official download link shared by release or operations staff. Download the Windows `.exe` that matches the box release and double-click it to install.
 4. **Connect the box and use OTA.** After installation, open **More → Connect box** in Quantum Harness. Pair over Ethernet or Bluetooth, complete Wi-Fi setup if needed, then check model discovery and a streaming chat. For later updates, open **More → Connect box → Application updates**, select **Check for updates**, and then **Install update** if an eligible release is offered. Keep the desktop open to follow progress.
 
-## Move an existing installation onto OTA
+## Redeploy on existing devices
 
-A legacy installation needs a one-time manual cutover. The current box bootstrap requires a clean image and rejects existing application paths and service units. There is no supported in-place migration for a box installed with the old scripts.
+### Deploy the new version
 
-1. **Back up the old setup.** Keep a restorable image of the legacy box and a secure backup of its gateway configuration, SSH identity, pairing records, and network settings. Back up Windows application data and workspaces before replacing the desktop app. Treat those backups as recovery material. The current bootstrap does not import legacy state.
-2. **Provision a clean box image.** Use a replacement box or reimage the existing box after saving the recovery image. Apply the same one-time bootstrap described above. Supply the required gateway configuration through `--gateway-config`, then plan to pair the PCs again. The old box scripts and OTA bootstrap manage different layouts.
-3. **Install the matching Windows installer manually.** For an existing Quantum Harness Next installation with the same installer identity, close the app and install over it using the installer verified and provided by release or operations staff. Keep the backups until you have verified the result. The older WPF desktop uses a separate installation identity and has no automatic data migration to Quantum Harness Next. See [Windows installation and upgrade notes](../../docs/development/harness-next.md).
-4. **Pair and validate.** Connect each PC to the provisioned box and confirm both use the same release ID. Verify model discovery and a streaming chat before relying on in-app updates for subsequent releases.
+Use the box's local console and a source checkout that matches the OTA release. The commands below are for the legacy installation with both application services enabled and running. They keep the OS, SSH host keys, and NetworkManager Wi-Fi profiles. Take a restorable disk image before starting. Use a clean image if the OS lacks the required drivers or dependencies. This procedure has yet to be tested on a physical box.
+
+1. **Prepare and verify the signed release.** From a repository checkout outside the legacy application directories, enter an administrator Bash shell with `sudo bash`. Fill in the stable version and sequence provided by the release operator. Keep the trusted public key outside the old application directories. The commands copy the existing gateway configuration to a private staging directory. Change `gateway_config` if operations staff supplied a replacement. Run the next two blocks in the same shell. Continue only after each succeeds.
+
+   ```bash
+   # Set the stable feed URL, expected version and sequence, and local inputs.
+   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
+   release_version='<release-version>'
+   sequence='<stable-sequence>'
+   public_key='/path/to/clawbox-release-key.pem'
+   gateway_config='/var/lib/quantum-harness/model-gateway.json'
+   # Derive the versioned bundle filename and download URL.
+   bundle="ClawBox-$release_version-rk3568.tar.gz"
+   artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
+   # Create a private staging directory for the downloaded files.
+   stage=$(mktemp -d /root/clawbox-ota-stage.XXXXXX)
+   (
+     # Stop the preparation block if any check or download fails.
+     set -e
+     # Confirm that the private staging directory was created.
+     test -d "$stage"
+     # Verify hardware and Python dependencies before stopping the old services.
+     grep -aqzFx 'rockchip,rk3568' /proc/device-tree/compatible
+     /usr/bin/python3 -B -c 'import dbus, gi, cryptography'
+     # Check that the two local inputs and the SSH host key are readable.
+     test -r "$public_key"
+     test -r "$gateway_config"
+     test -r /etc/ssh/ssh_host_ed25519_key
+     # Copy the gateway configuration before moving its legacy directory.
+     install -m 600 -- "$gateway_config" "$stage/model-gateway.json"
+     # Download the stable manifest and versioned bundle over HTTPS.
+     curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/manifest.json" "$feed"
+     curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/$bundle" "$artifact_base/$bundle"
+     # Verify the signed manifest and compare the local bundle with it.
+     /usr/bin/python3 -B scripts/release/verify-ota-release.py --manifest "$stage/manifest.json" \
+       --key "$public_key" --channel stable --version "$release_version" \
+       --sequence "$sequence" --bundle "$stage/$bundle"
+   )
+   ```
+
+2. **Back up the legacy installation and run OTA bootstrap.** Save the printed backup path. If any command fails after the backup path is printed, use the rollback block below. The script preserves administrator SSH keys and removes legacy ClawBox pairing entries from the live file so PCs can pair again.
+
+   ```bash
+   (
+     # Stop on errors and restrict access to backup files.
+     set -e
+     umask 077
+     # Confirm both legacy units are enabled and running and that OTA has not been provisioned.
+     for unit in clawbox-network.service quantum-model-gateway.service; do
+       test "$(systemctl is-enabled "$unit")" = enabled
+       systemctl is-active --quiet "$unit"
+     done
+     for path in /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
+       /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service; do
+       test ! -e "$path" && test ! -L "$path" || exit 1
+     done
+     # Create a private backup and record which paths belong to the legacy installation.
+     backup=$(mktemp -d /root/clawbox-pre-ota.XXXXXX)
+     printf '%s\n' /opt/clawbox-network /opt/quantum-harness \
+       /var/lib/clawbox-network /var/lib/quantum-harness \
+       /etc/systemd/system/clawbox-network.service \
+       /etc/systemd/system/quantum-model-gateway.service \
+       /etc/avahi/services/clawbox.service > "$backup/legacy-paths"
+     printf 'Migration backup: %s\n' "$backup"
+     # Stop and disable the old services before moving their files.
+     systemctl disable --now clawbox-network.service quantum-model-gateway.service
+     while IFS= read -r path; do
+       if [ -e "$path" ] || [ -L "$path" ]; then
+         mkdir -p "$backup/old$(dirname "$path")"
+         mv -- "$path" "$backup/old$path"
+       fi
+     done < "$backup/legacy-paths"
+     # Back up authorized_keys and keep entries other than ClawBox's restricted pairing keys.
+     keys=/root/.ssh/authorized_keys
+     if [ -e "$keys" ] || [ -L "$keys" ]; then
+       test -f "$keys" && test ! -L "$keys" || exit 1
+       cp -p -- "$keys" "$backup/authorized_keys"
+       tmp_keys=$(mktemp /root/.ssh/authorized_keys.ota.XXXXXX)
+       awk '!(/command="\/bin\/false"/ && /no-pty/ && / ssh-ed25519 [A-Za-z0-9+\/=]+ clawbox-reverse-tunnel$/)' \
+         "$keys" > "$tmp_keys"
+       mv -- "$tmp_keys" "$keys"
+     else
+       touch "$backup/no-authorized-keys"
+     fi
+     # Mark the point after which any new files belong to the OTA installation.
+     touch "$backup/bootstrap-started"
+     # Install the verified release, OTA services, feed configuration, and public key.
+     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel stable --feed "$feed" \
+       --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
+       --key "$public_key" --gateway-config "$stage/model-gateway.json"
+     # Confirm that the applications and on-demand updater are running.
+     systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
+     # Inspect startup logs before pairing PCs again.
+     journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 100
+   )
+   ```
+
+3. **Install the matching Windows release and validate.** Back up Windows app data and workspaces. Download the official `.exe` supplied by release or operations staff and double-click it. Close Quantum Harness Next before installing over an existing installation with the same installer identity. The older WPF app uses a separate identity and its data does not migrate automatically. Pair the PCs again, confirm that the desktop and box show the same release, and test model discovery and a streaming chat. Keep the backup until these checks pass. [Windows installation and upgrade notes](../development/harness-next.md)
+
+### Restore the previous installation after a failed deployment
+
+Run on the box's local console in administrator Bash. Set `backup` to the exact path printed during migration. The commands save the OTA files for diagnosis, restore legacy files and SSH authorizations, and restart the old services. Run the block once. If it fails partway, keep the backup and use the disk image to recover, or inspect the saved files before retrying.
+
+```bash
+(
+  # Stop on errors so a failed restoration does not start the old services.
+  set -eo pipefail
+  umask 077
+  backup='/root/clawbox-pre-ota.REPLACE_ME'
+  # Confirm the chosen backup contains the migration's saved paths.
+  test -f "$backup/legacy-paths"
+  if [ -f "$backup/bootstrap-started" ]; then
+    # Stop the new services and disable boot-time OTA recovery before moving their units.
+    for unit in clawbox-ota.service clawbox-ota-recover.service clawbox-network.service quantum-model-gateway.service; do
+      if [ -e "/etc/systemd/system/$unit" ]; then
+        systemctl disable --now "$unit"
+      fi
+    done
+    # Move the new installation aside while keeping its files and logs available.
+    {
+      cat "$backup/legacy-paths"
+      printf '%s\n' /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
+        /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service
+    } | while IFS= read -r path; do
+      if [ -e "$path" ] || [ -L "$path" ]; then
+        mkdir -p "$backup/ota$(dirname "$path")"
+        mv -- "$path" "$backup/ota$path"
+      fi
+    done
+  fi
+  # Restore the old files that were moved, including after a partial cutover.
+  while IFS= read -r path; do
+    if [ -e "$backup/old$path" ] || [ -L "$backup/old$path" ]; then
+      mkdir -p "$(dirname "$path")"
+      mv -- "$backup/old$path" "$path"
+    fi
+  done < "$backup/legacy-paths"
+  # Save the current authorized_keys and reinstate the original file if it existed.
+  keys=/root/.ssh/authorized_keys
+  if [ -f "$backup/authorized_keys" ] || [ -f "$backup/no-authorized-keys" ]; then
+    if [ -e "$keys" ] || [ -L "$keys" ]; then
+      mv -- "$keys" "$backup/ota-authorized_keys"
+    fi
+    if [ -f "$backup/authorized_keys" ]; then
+      cp -p -- "$backup/authorized_keys" "$keys"
+    fi
+  fi
+  # Reload systemd and discovery, then restart and check the legacy services.
+  systemctl daemon-reload
+  systemctl reload-or-restart avahi-daemon.service
+  systemctl enable --now clawbox-network.service quantum-model-gateway.service
+  systemctl is-active clawbox-network.service quantum-model-gateway.service
+)
+```
+
+For a clean-image cutover, restore or flash a supported RK3568 image and follow [the fresh installation procedure](#install-on-a-fresh-pc-and-box). Keep the old disk image until the new setup is verified.
 
 ## What happens during an update
 
