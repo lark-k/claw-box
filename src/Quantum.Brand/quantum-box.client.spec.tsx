@@ -85,9 +85,9 @@ it.each(['error', 'dropped during activation'])('restores the tunnel without rew
 
 it('prefers 122B on older boxes, refreshes unavailable models and uses the automatic route when offered', async () => {
   vi.useFakeTimers()
-  const preferred = 'server1::Qwen3.5-122B-AWQ'
-  const newer = 'server3::Qwen3.8-27B'
-  const larger = 'server2::Qwen3.5-35B-A3B-256K'
+  const preferred = 'legacy1::Qwen3.5-122B-AWQ'
+  const newer = 'legacy3::Qwen3.8-27B'
+  const larger = 'legacy2::Qwen3.5-35B-A3B-256K'
   let ids = [larger, newer, preferred]
   const { mutate, stop } = connection(async ({ op }) => {
     if (op === 'models') return ids
@@ -104,6 +104,30 @@ it('prefers 122B on older boxes, refreshes unavailable models and uses the autom
     ids = ['quantum-auto', larger, newer, preferred]
     await vi.advanceTimersByTimeAsync(30000)
     expect(selected()).toEqual([preferred, newer, 'quantum-auto'])
+  } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
+})
+
+it('keeps one hidden automatic model while the 5090 changes its model ID', async () => {
+  vi.useFakeTimers()
+  let ids = ['server1::Qwen3.5-122B-AWQ', 'server2::P40']
+  const { mutate, stop } = connection(async ({ op }) => {
+    if (op === 'models') return ids
+    return { connected: true, localPort: 1234, token: 'test-token' }
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mutate).toHaveBeenCalledWith('llm-pi-ai', [expect.objectContaining({
+      value: expect.objectContaining({
+        retryPolicy: { mode: 'normal', maxRetries: 0 },
+        models: [expect.objectContaining({ id: 'quantum-box-auto' })],
+      }),
+    })], undefined)
+    expect(mutate.mock.calls.filter(([section]) => section === 'agent-default-model')[0]?.[1])
+      .toContainEqual({ op: 'set', path: ['model'], value: 'quantum-box-auto' })
+    ids = ['server2::P40', 'server1::GLM-5.3-Flash']
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(mutate.mock.calls.filter(([section]) => section === 'llm-pi-ai')).toHaveLength(1)
+    expect(mutate.mock.calls.filter(([section]) => section === 'agent-default-model')).toHaveLength(1)
   } finally { stop(); vi.unstubAllGlobals(); vi.useRealTimers() }
 })
 
@@ -388,16 +412,27 @@ it.each([
 it.each([
   { failedOp: 'current-wifi', message: '电脑当前没有连接 Wi-Fi，请先连接 Wi-Fi 再重试。' },
   { failedOp: 'discover', message: '蓝牙不可用，请在电脑设置中开启蓝牙，并将盒子放在附近。' },
-])('keeps a regular $failedOp error on the connection page', async ({ failedOp, message }) => {
+  { failedOp: 'empty', message: zh.noBoxes },
+])('shows $failedOp feedback directly below the search button until a successful rescan', async ({ failedOp, message }) => {
+  let blocked = true
   const call = vi.fn(async (request: Record<string, unknown>) => {
-    if (request.op === failedOp) throw new Error(message)
+    if (request.op === failedOp && blocked) throw new Error(message)
     if (request.op === 'current-wifi') return { name: 'Office Wi-Fi' }
+    if (request.op === 'discover') return blocked && failedOp === 'empty' ? [] : [{ address: '42', name: 'Quantum Box' }]
     return { connected: false }
   })
   render(<BoxEditor {...desktopProps(call)} />)
   fireEvent.click(screen.getByRole('button', { name: zh.wireless }))
-  expect((await screen.findByRole('alert')).textContent).toBe(message)
+  const alert = await screen.findByRole('alert')
+  expect(alert.textContent).toBe(message)
   expect(screen.queryByRole('dialog')).toBeNull()
+  const searchAgain = screen.getByRole('button', { name: zh.scanAgain })
+  expect(searchAgain.nextElementSibling).toBe(alert)
+  if (failedOp === 'current-wifi') expect(call).not.toHaveBeenCalledWith({ op: 'discover' })
+  blocked = false
+  fireEvent.click(searchAgain)
+  await screen.findByRole('option', { name: 'Quantum Box' })
+  expect(screen.queryByRole('alert')).toBeNull()
 })
 
 it('keeps a pairing failure on the connection step and clears the password', async () => {
