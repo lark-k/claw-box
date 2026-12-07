@@ -221,7 +221,7 @@ def apply():
 
     main = 'apps/desktop/src/main.ts'
     def native_identity(text):
-        text = product_text(text).replace("import { installFileActions }", "import { QuantumCompanion } from './quantum-companion.ts'\nimport { installFileActions }", 1)
+        text = product_text(text).replace("import { installFileActions }", "import { existsSync } from 'node:fs'\nimport { QuantumCompanion } from './quantum-companion.ts'\nimport { QuantumOta } from './quantum-ota.ts'\nimport { installFileActions }", 1)
         text = text.replace('let focusPrimaryWindow =',
                             "app.setName('Quantum Harness')\nif (process.platform === 'win32') app.setAppUserModelId('com.quantum.harness.next')\n\nlet focusPrimaryWindow =", 1)
         text = text.replace('    width: 1280,', "    title: 'Quantum Harness',\n    icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon-windows.png'),\n    width: 1280,", 1)
@@ -229,11 +229,17 @@ def apply():
         text = text.replace('needsWelcome(', "quantumNeedsWelcome(")
         text = text.replace("let focusPrimaryWindow =", "const quantumNeedsWelcome = (value: Parameters<typeof needsWelcome>[0]) => process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && needsWelcome(value)\n\nlet focusPrimaryWindow =", 1)
         text = text.replace('  installDesktopDirectoryPicker(() => mainWindow)', '''  if (process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum') {
-    const quantumBox = new QuantumCompanion()
+    const quantumBox = new QuantumCompanion(existsSync(join(process.resourcesPath, 'quantum-ota.json')) ? app.getVersion() : undefined)
+    const quantumOta = new QuantumOta(quantumBox, () => mainWindow, version => prepareUpdateRestart(version, true),
+      message => { publishUpdate({ phase: 'error', failedOperation: 'install', message }) })
     ipcMain.handle('quantum-box:call', (event, request: unknown) => {
       assertDesktopSender(event, ['app'])
       if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('Rejected box command')
       if (process.platform === 'win32' && typeof request === 'object' && request !== null && 'op' in request) {
+        if (request.op === 'update-state') return quantumOta.state()
+        if (request.op === 'update-check') return quantumOta.check()
+        if (request.op === 'update-install' && 'target' in request) return quantumOta.start(request.target)
+        if (typeof request.op === 'string' && request.op.startsWith('ota-')) throw new Error('Rejected box update command')
         if (request.op === 'open-location-settings') return shell.openExternal('ms-settings:privacy-location')
         if (request.op === 'open-bluetooth-settings') return shell.openExternal('ms-settings:bluetooth')
       }
@@ -242,6 +248,32 @@ def apply():
     app.on('will-quit', () => { quantumBox.dispose() })
   }
   installDesktopDirectoryPicker(() => mainWindow)''', 1)
+        text = replace_exact(
+            text, '  const updates = new DesktopUpdateCoordinator(\n    publishUpdate,\n    async () => {',
+            "  const prepareUpdateRestart = async (version = '', confirmed = false): Promise<boolean> => {",
+        )
+        text = replace_exact(
+            text, 'const ready = desktopUpdateReadyConfirmation(locale.messages, updates.state.version ?? \'\', process.platform)',
+            'const ready = desktopUpdateReadyConfirmation(locale.messages, version, process.platform)',
+        )
+        text = replace_exact(
+            text, "mandatoryUI?.confirm(updates.state.version ?? '', active)", "mandatoryUI?.confirm(version, active)",
+        )
+        text = replace_exact(
+            text, "      } else {\n        const result = await updateDialog.show(parent, confirmation)",
+            "      } else if (!confirmed || active) {\n        const result = await updateDialog.show(parent, confirmation)",
+        )
+        text = replace_exact(
+            text, '      return true\n    },\n    undefined, undefined, undefined,',
+            "      return true\n  }\n"
+            "  const updates: DesktopUpdateCoordinator = new DesktopUpdateCoordinator(\n    publishUpdate,\n"
+            "    () => prepareUpdateRestart(updates.state.version),\n"
+            "    undefined, () => process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml')), undefined,",
+        )
+        text = replace_exact(
+            text, '  const policyConfig = resolveDesktopPolicyConfig(policyInput, !app.isPackaged)',
+            "  const policyConfig = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? undefined : resolveDesktopPolicyConfig(policyInput, !app.isPackaged)",
+        )
         text = replace_exact(
             text, '  const applicationItems = (): MenuItemConstructorOptions[] => [',
             "  const quantumMenu = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum'\n"
@@ -264,9 +296,20 @@ def apply():
     # Compose from the same baseline; the prior product-only pass is an accepted intermediate.
     edit(main, native_identity)
     publish('apps/desktop/src/quantum-companion.ts', (Path(__file__).parent / 'quantum-companion.ts').read_bytes())
+    publish('apps/desktop/src/quantum-ota.ts', (Path(__file__).parent / 'quantum-ota.ts').read_bytes())
+    publish('apps/desktop/tests/quantum-ota.spec.ts', (Path(__file__).parent / 'quantum-ota.spec.ts').read_bytes())
+    edit('apps/desktop/scripts/desktop-build-version.mjs', lambda text: replace_exact(
+        text, "  if (build.version === product.version) return build.version",
+        "  if (process.env.QUANTUM_OTA_CONFIG && build.prerelease.length === 0) return build.version\n"
+        "  if (build.version === product.version) return build.version",
+    ))
+    edit('apps/desktop/scripts/package-target.ts', lambda text: replace_exact(
+        text, "await execute(invocation.unsigned ? ['run', 'build', '--profile', 'local']",
+        "await execute(invocation.unsigned || environment.QUANTUM_OTA_CONFIG ? ['run', 'build', '--profile', 'local']",
+    ))
     edit('apps/desktop/src/preload-app.ts', lambda text: text.replace(
         "  contextBridge.exposeInMainWorld('dshOnboarding', {",
-        "  if (process.isMainFrame) contextBridge.exposeInMainWorld('quantumBox', { call: (request: unknown) => ipcRenderer.invoke('quantum-box:call', request) as Promise<unknown> })\n  contextBridge.exposeInMainWorld('dshOnboarding', {", 1))
+        "  if (process.isMainFrame) contextBridge.exposeInMainWorld('quantumBox', { ota: true, call: (request: unknown) => ipcRenderer.invoke('quantum-box:call', request) as Promise<unknown> })\n  contextBridge.exposeInMainWorld('dshOnboarding', {", 1))
     edit('apps/desktop/tsdown.config.ts', lambda text: text.replace(
         "const clientVersionDefine = {", "const clientVersionDefine = { 'process.env.DSH_CLIENT_BUILD_PROFILE': JSON.stringify(clientEnvironment.DSH_CLIENT_BUILD_PROFILE),"))
     publish('apps/desktop/src/runtime-path.ts', (Path(__file__).parent / 'runtime-path.ts').read_bytes())
@@ -422,6 +465,10 @@ def apply():
     publish('apps/desktop/scripts/quantum-nsis.mjs', (Path(__file__).parent / 'quantum-nsis.mjs').read_bytes())
     edit(config, lambda text: product_text(text).replace('`deepseek-harness-', '`quantum-harness-')
          .replace("import { installWindowsDirectoryInstaller }", "import { installQuantumNsis } from './quantum-nsis.mjs'\nimport { installWindowsDirectoryInstaller }", 1)
+         .replace('const policy = unsigned ? undefined : resolveDesktopPolicyEnvironment(env)',
+                  'const policy = unsigned || env.QUANTUM_OTA_CONFIG ? undefined : resolveDesktopPolicyEnvironment(env)')
+         .replace("url: update.publicUrl, channel: update.channel",
+                  "url: env.QUANTUM_OTA_CONFIG ? new URL('.', JSON.parse(readFileSync(env.QUANTUM_OTA_CONFIG, 'utf8')).stable).href : update.publicUrl, channel: update.channel")
          .replace("if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()", "if (resolvedPlatform === 'win32' && env.QUANTUM_STANDARD_NSIS === '1') installQuantumNsis()\n  if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()")
          .replace("const policy = packagesMacOS && unsigned ? undefined", "const policy = unsigned ? undefined")
          .replace("if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()", "if (resolvedPlatform === 'win32' && env.QUANTUM_STANDARD_NSIS !== '1') installWindowsDirectoryInstaller()")
@@ -430,7 +477,7 @@ def apply():
          .replace("installerSidebar: join(buildPaths.root, 'installer-ui', 'uninstaller-sidebar.bmp')", "installerSidebar: env.QUANTUM_STANDARD_NSIS === '1' ? undefined : join(buildPaths.root, 'installer-ui', 'uninstaller-sidebar.bmp')")
          .replace("uninstallerSidebar: join(buildPaths.root, 'installer-ui', 'uninstaller-sidebar.bmp')", "uninstallerSidebar: env.QUANTUM_STANDARD_NSIS === '1' ? undefined : join(buildPaths.root, 'installer-ui', 'uninstaller-sidebar.bmp')")
          .replace("include: fileURLToPath(new URL('./installer.nsh', import.meta.url))", "include: env.QUANTUM_STANDARD_NSIS === '1' ? undefined : fileURLToPath(new URL('./installer.nsh', import.meta.url))")
-         .replace('    extraResources: [', "    extraResources: [" + chr(10) + "      ...(packagesWindows && env.QUANTUM_BOX_COMPANION_DIR ? [{ from: env.QUANTUM_BOX_COMPANION_DIR, to: 'quantum-box' }] : []),", 1)
+         .replace('    extraResources: [', "    extraResources: [" + chr(10) + "      ...(packagesWindows && env.QUANTUM_BOX_COMPANION_DIR ? [{ from: env.QUANTUM_BOX_COMPANION_DIR, to: 'quantum-box' }] : [])," + chr(10) + "      ...(packagesWindows && env.QUANTUM_OTA_CONFIG ? [{ from: env.QUANTUM_OTA_CONFIG, to: 'quantum-ota.json' }] : []),", 1)
          .replace('allowToChangeInstallationDirectory: false', 'allowToChangeInstallationDirectory: true'))
     edit('apps/desktop/scripts/desktop-toolchain-preflight.ts', lambda text: text.replace(
         "  if (platform === 'win32') failures.push", "  if (platform === 'win32' && environment.QUANTUM_STANDARD_NSIS !== '1') failures.push"))
@@ -450,9 +497,14 @@ def apply():
   } else await preparePayload({ target: resolveDesktopBuildTarget(), output: paths.runtime, cache: paths.downloads, version })'''))
     # Upstream's unsigned local build profile is the coherent Quantum artifact profile.
     edit('scripts/client-build-environment.ts', lambda text: text.replace("DSH_CLIENT_BUILD_PROFILE: 'local',", "DSH_CLIENT_BUILD_PROFILE: 'quantum',\n        DSH_CLIENT_TITLE: 'Quantum Harness',"))
-    edit('apps/desktop/scripts/desktop-package-environment.mjs', lambda text: text
-         .replace("  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", "  if (options.unsigned && platform === 'win32') return { ...environment, DSH_DESKTOP_APP_ID: 'com.quantum.harness.next', DSH_DESKTOP_UNSIGNED: '1' }\n  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", 1)
-         .replace("if (target.platform !== 'darwin' || !options.unsigned) resolveDesktopPolicyEnvironment(environment)", "if (!options.unsigned) resolveDesktopPolicyEnvironment(environment)"))
+    edit('apps/desktop/scripts/desktop-package-environment.mjs', lambda text: replace_exact(
+         text.replace("  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", "  if (options.unsigned && platform === 'win32') return { ...environment, DSH_DESKTOP_APP_ID: 'com.quantum.harness.next', DSH_DESKTOP_UNSIGNED: '1' }\n  const compression = environment.PACKAGE_WINDOWS_COMPRESSION_LEVEL", 1)
+         .replace("if (target.platform !== 'darwin' || !options.unsigned) resolveDesktopPolicyEnvironment(environment)", "if (!options.unsigned && !environment.QUANTUM_OTA_CONFIG) resolveDesktopPolicyEnvironment(environment)"),
+         '    ...settings,\n    ...(environment.DSH_DESKTOP_UPDATE_CHANNEL',
+         "    ...settings,\n"
+         "    ...(platform === 'win32' && environment.QUANTUM_OTA_CONFIG ? { DSH_DESKTOP_APP_ID: 'com.quantum.harness.next' } : {}),\n"
+         "    ...(environment.DSH_DESKTOP_UPDATE_CHANNEL",
+    ))
     edit('apps/web/public/manifest.webmanifest', lambda text: text.replace('DeepSeek Harness', NAME).replace('"DSH"', '"Quantum Harness"'))
     edit('apps/web/index.html', lambda text: product_text(replace_exact(
         text, 'name="apple-mobile-web-app-title" content="DSH"', f'name="apple-mobile-web-app-title" content="{NAME}"',

@@ -10,13 +10,13 @@ import type { BoxSettings } from '../box-settings.ts'
 import { validBoxHost } from '../box-settings.ts'
 import { en, zh, type BoxKey } from './box-locales.ts'
 import { boxAutomaticRoute, orderedBoxModels } from './box-routing-policy.ts'
-import { QuantumBoxMenu, QuantumBoxSection, QuantumBoxToast, type BoxInjected } from './QuantumBox.tsx'
+import { QuantumBoxMenu, QuantumBoxSection, QuantumBoxToast, QuantumUpdateRequired, type BoxInjected } from './QuantumBox.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap { 'settings.box': BoxKey }
 }
 
-type NativeBridge = { call: (value: unknown) => Promise<unknown> }
+type NativeBridge = { call: (value: unknown) => Promise<unknown>; ota?: true }
 type BoxConnection = {
   connected: true
   localPort: number
@@ -54,6 +54,7 @@ export function applyQuantumBox(ctx: Context): void {
   const t = ctx.locale.bind('settings.box')
   const form = ctx.configForms.get<BoxSettings>('ui-settings-account')
   const notice = createSnapshotStore(0)
+  const updateRequired = createSnapshotStore(false)
   let noticeSequence = 0
   let active: BoxConnection | undefined
   let modelReady = false
@@ -118,6 +119,16 @@ export function applyQuantumBox(ctx: Context): void {
   }
   const configureModels = async (bridge: NativeBridge, connection: BoxConnection, verifyInference: boolean) => {
     lastRefresh = Date.now()
+    const update = bridge.ota === true ? await bridge.call({ op: 'update-state' }).catch(() => undefined) : undefined
+    const mismatch = typeof update === 'object' && update !== null && 'mismatch' in update && update.mismatch === true
+    updateRequired.set(mismatch)
+    if (typeof update === 'object' && update !== null && 'enabled' in update && update.enabled === true
+        && (mismatch || ('offline' in update && update.offline === true))) {
+      if (providerMayExist) {
+        try { await removeModel() } finally { active = connection }
+      }
+      return false
+    }
     let value = await bridge.call({ op: 'models' })
     if (verifyInference) {
       // A recently joined box can return its cached empty catalog while its upstreams start.
@@ -147,7 +158,9 @@ export function applyQuantumBox(ctx: Context): void {
     if (signature !== lastModels) {
       const provider = await ctx.remote.settings.mutate('llm-pi-ai', [{ op: 'set', path: ['providers', boxProvider], value: {
         displayName: 'Quantum Box', apiKeyEnv: 'QUANTUM_BOX_DEVICE_API_KEY', api: 'openai-completions',
-        baseURL: `http://127.0.0.1:${connection.localPort}/v1`,
+        baseURL: `http://127.0.0.1:${connection.localPort}${typeof update === 'object' && update !== null
+          && 'enabled' in update && update.enabled === true && 'desktop' in update && typeof update.desktop === 'string'
+          ? `/app/${update.desktop}` : ''}/v1`,
         compat: { supportsDeveloperRole: false, maxTokensField: 'max_tokens', thinkingFormat: 'chat-template', chatTemplateKwargs: { enable_thinking: { $var: 'thinking.enabled' } } },
         ...(routed ? { retryPolicy: { mode: 'normal', maxRetries: 0 } } : {}),
         models: configuredIds.map(id => ({ id, input: ['text', 'image'], reasoningEfforts: { off: null, medium: 'medium' }, ...(connection.contextWindow ? { contextWindow: connection.contextWindow } : {}) })),
@@ -204,6 +217,7 @@ export function applyQuantumBox(ctx: Context): void {
     const bridge = getBridge()
     if (bridge === undefined) throw new Error(t('desktopOnly'))
     if (request.op === 'status') return status()
+    if (request.op === 'update-state' || request.op === 'update-check' || request.op === 'update-install') return bridge.call(request)
     if (request.op === 'discover' || request.op === 'current-wifi') return bridge.call(request)
     return serialize(async () => {
       if (request.op === 'prepare-models') {
@@ -253,6 +267,7 @@ export function applyQuantumBox(ctx: Context): void {
   const injected = (): BoxInjected => ({
     hooks: { box: form },
     ...(getBridge() === undefined ? {} : { call }),
+    ...(getBridge()?.ota === true ? { ota: true } : {}),
     announceConnected: () => { notice.set(++noticeSequence) },
     save: (host, port, revision) => {
       if (!validBoxHost(host) || !Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(false)
@@ -273,6 +288,10 @@ export function applyQuantumBox(ctx: Context): void {
     name: 'shell.overlay', id: 'quantum-box.connected', locale: 'settings.box',
     inject: () => ({ hooks: { notice }, dismiss: (shown: number) => { if (shown === notice.getSnapshot()) notice.set(0) } }),
   }, QuantumBoxToast))
+  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    name: 'shell.overlay', id: 'quantum-box.update-required', locale: 'settings.box',
+    inject: () => ({ hooks: { updateRequired }, call }),
+  }, QuantumUpdateRequired))
   ctx.slots.inject('settings.launcher', () => ctx.slots.register({
     name: 'settings.launcher', locale: 'settings.box', inject: injected,
   }, QuantumBoxMenu))

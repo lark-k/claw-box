@@ -165,6 +165,7 @@ class Owners:
             existing = self.authorized.read_text() if self.authorized.exists() else ""
             line = ('no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc,command="/bin/false",'
                     'permitopen="127.0.0.1:18789",permitopen="127.0.0.1:18791",permitopen="127.0.0.1:18792",'
+                    'permitopen="127.0.0.1:18793",'
                     'permitlisten="127.0.0.1:18791" ' + normalized + " clawbox-reverse-tunnel\n")
             # Mark first: an interrupted enrollment stays closed instead of reopening to strangers.
             self._mark()

@@ -6,6 +6,7 @@ import http.client
 import json
 from pathlib import Path
 import re
+import signal
 import socket
 import threading
 import time
@@ -71,6 +72,7 @@ class Gateway(ThreadingHTTPServer):
         if clients is not None and (not isinstance(clients, str) or not Path(clients).is_absolute()):
             raise ValueError('clientTokensFile must be an absolute path')
         self.config = config
+        self.release = None
         self.upstream = self.entries[0][1]
         self.catalog = {}
         self.catalog_at = 0
@@ -121,6 +123,10 @@ class Gateway(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(15)
+        super().setup()
+
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, *_args):
@@ -137,6 +143,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == '/health':
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         self.relay()
 
     def do_POST(self):
@@ -146,6 +157,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Origin') or not authorized(self.server.config, self.headers.get('Authorization', '')):
             self.error(401, 'unauthorized')
             return
+        if self.server.release is not None:
+            prefix = f'/app/{self.server.release}'
+            if not self.path.startswith(prefix + '/'):
+                self.error(409, 'release_mismatch')
+                return
+            self.path = self.path[len(prefix):]
         if (self.command, self.path) not in {('GET', '/v1/models'), ('POST', '/v1/chat/completions')}:
             self.error(404, 'unsupported_endpoint')
             return
@@ -298,6 +315,13 @@ def main():
     with open(args.config, encoding='utf-8-sig') as source:
         config = json.load(source)
     with Gateway(('127.0.0.1', args.port), config) as server:
+        application = Path(__file__).resolve().parent.parent
+        if application.parent == Path('/opt/clawbox-ota/releases'):
+            server.release = application.name
+        server.daemon_threads = False
+        # shutdown must run outside serve_forever's thread. Closing the server
+        # then waits for existing requests while the service stop deadline applies.
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
         print(f'Quantum model gateway listening on 127.0.0.1:{server.server_port}', flush=True)
         try:
             server.serve_forever()

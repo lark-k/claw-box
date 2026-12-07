@@ -1,5 +1,16 @@
 /** Quantum connection copy, owned by the box feature. */
 export const en = {
+  otaTitle: 'Application updates', otaRequired: 'Update required', otaCheck: 'Check for updates', otaInstall: 'Install update',
+  otaWindows: 'Windows', otaBox: 'Box', otaTarget: 'Channel release',
+  otaAhead: 'An installed release is newer than the channel release.', otaCurrent: 'Both devices are up to date.',
+  otaBoth: 'The box will update first, then Windows.', otaBoxOnly: 'Only the box will update.', otaWindowsOnly: 'Only Windows will update.',
+  otaManual: 'Connect to the box to start an update. If you cannot connect, ask the operator or the PC that updated it for the box version, then install the signed Windows installer for that version.',
+  otaFailed: 'The update did not complete. Check the box connection and try checking for updates again.',
+  otaDownloadWindows: 'Downloading Windows installer', otaVerifyWindows: 'Verifying Windows installer',
+  otaStartBox: 'Starting box update', otaVerifyBox: 'Verifying box release', otaDownloadBox: 'Downloading box release',
+  otaRestartBox: 'Restarting box services', otaHealth: 'Checking box health', otaRollback: 'Restoring previous box release',
+  otaReconnect: 'Reconnecting to box', otaInstallWindows: 'Installing Windows update', otaComplete: 'Update complete',
+  otaDeferred: 'Windows installation was deferred. Check for updates to continue when ready.',
   title: 'Connect box', menu: 'More', settings: 'Settings', close: 'Close',
   heading: 'Your Quantum box', status: 'Not connected',
   description: 'Connect your box to use the model service provided by Quantum Harness.',
@@ -52,6 +63,17 @@ export const en = {
 } as const
 export type BoxKey = keyof typeof en
 export const zh: Record<BoxKey, string> = {
+  otaTitle: '应用更新', otaRequired: '需要更新', otaCheck: '检查更新', otaInstall: '安装更新',
+  otaWindows: 'Windows', otaBox: '盒子', otaTarget: '频道版本',
+  otaAhead: '已安装的版本比频道版本更新。', otaCurrent: '两台设备均为最新版本。',
+  otaBoth: '先更新盒子，再更新 Windows。', otaBoxOnly: '仅更新盒子。', otaWindowsOnly: '仅更新 Windows。',
+  otaManual: '请连接盒子后再更新。如果无法连接，请向管理员或启动更新的电脑查询盒子版本，然后安装该版本的 Windows 签名安装包。',
+  otaFailed: '更新未完成。请检查盒子连接，再次检查更新。',
+  otaDownloadWindows: '正在下载 Windows 安装包', otaVerifyWindows: '正在验证 Windows 安装包',
+  otaStartBox: '正在启动盒子更新', otaVerifyBox: '正在验证盒子版本', otaDownloadBox: '正在下载盒子版本',
+  otaRestartBox: '正在重启盒子服务', otaHealth: '正在检查盒子运行状态', otaRollback: '正在恢复先前的盒子版本',
+  otaReconnect: '正在重新连接盒子', otaInstallWindows: '正在安装 Windows 更新', otaComplete: '更新完成',
+  otaDeferred: '已推迟安装 Windows 更新。准备就绪后请再次检查更新。',
   title: '连接盒子', menu: '更多', settings: '设置', close: '关闭',
   heading: '你的 Quantum 盒子', status: '尚未连接',
   description: '连接盒子，使用 Quantum Harness 提供的模型服务',

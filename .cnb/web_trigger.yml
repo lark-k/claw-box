@@ -1,0 +1,19 @@
+branch:
+  - reg: ^main$
+    buttons:
+      - name: Publish OTA pilot
+        event: web_trigger_ota_pilot
+        permissions:
+          roles: [master]
+        inputs:
+          OTA_VERSION: { name: Release ID, type: input, required: true }
+          OTA_SEQUENCE: { name: Pilot publication sequence, type: input, required: true }
+          OTA_EXPIRES: { name: UTC expiry (YYYY-MM-DDTHH:MM:SSZ), type: input, required: true }
+      - name: Promote OTA to stable
+        event: web_trigger_ota_stable
+        permissions:
+          roles: [master]
+        inputs:
+          OTA_VERSION: { name: Tested pilot release ID, type: input, required: true }
+          OTA_SEQUENCE: { name: Stable publication sequence, type: input, required: true }
+          OTA_EXPIRES: { name: UTC expiry (YYYY-MM-DDTHH:MM:SSZ), type: input, required: true }

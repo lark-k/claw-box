@@ -49,7 +49,8 @@ export class QuantumBoxRouter {
 
   constructor(private readonly base: string, private readonly send: typeof fetch = fetch, private readonly now = Date.now) {
     const url = new URL(base)
-    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.port === '' || url.pathname !== '/v1'
+    const versioned = /^\/app\/(0|[1-9][0-9]{0,7})(\.(0|[1-9][0-9]{0,7})){2}\/v1$/u.test(url.pathname)
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.port === '' || (url.pathname !== '/v1' && !versioned)
       || url.username || url.password || url.search || url.hash) throw new Error('Invalid Quantum Box tunnel')
     this.chatUrl = `${base}/chat/completions`
   }

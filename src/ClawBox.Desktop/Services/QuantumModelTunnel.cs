@@ -1,5 +1,8 @@
 using System.Net.Sockets;
+using System.Net.Http;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 
@@ -11,7 +14,9 @@ public sealed class QuantumModelTunnel : IDisposable
     private readonly PrivateKeyFile key;
     private readonly SshClient client;
     private readonly ForwardedPortLocal forward;
+    private readonly ForwardedPortLocal otaForward;
     private readonly string endpoint;
+    private readonly string boxIdentity;
     private bool identityMismatch;
     private int disposed;
 
@@ -22,6 +27,7 @@ public sealed class QuantumModelTunnel : IDisposable
     {
         new SetupRequest(host, port, fingerprint).Validate();
         endpoint = $"{host}:{port}";
+        boxIdentity = fingerprint;
         if (!Path.IsPathFullyQualified(identityFile) || !File.Exists(identityFile)) throw new ArgumentException("Identity file is unavailable.", nameof(identityFile));
         key = new(identityFile);
         ConnectionInfo info = new(host, port, "root", new PrivateKeyAuthenticationMethod("root", key))
@@ -35,6 +41,7 @@ public sealed class QuantumModelTunnel : IDisposable
         };
         // Each process receives an independent ephemeral loopback port; no fixed port contention.
         forward = new("127.0.0.1", 0, "127.0.0.1", 18792);
+        otaForward = new("127.0.0.1", 0, "127.0.0.1", 18793);
     }
 
     public async Task Connect(CancellationToken cancellation)
@@ -46,6 +53,8 @@ public sealed class QuantumModelTunnel : IDisposable
             await client.ConnectAsync(cancellation);
             client.AddForwardedPort(forward);
             forward.Start();
+            client.AddForwardedPort(otaForward);
+            otaForward.Start();
         }
         catch (Exception error)
         {
@@ -62,12 +71,72 @@ public sealed class QuantumModelTunnel : IDisposable
         }
     }
 
+    public async Task<JsonElement> UpdateRequest(string operation, string target, CancellationToken cancellation, bool probeGateway = true)
+    {
+        if (operation is not ("release" or "status" or "start") || !Alive || !otaForward.IsStarted)
+            throw new InvalidOperationException("The box update connection is unavailable.");
+        if (operation == "start"
+            ? !System.Text.RegularExpressions.Regex.IsMatch(target, @"\A(0|[1-9][0-9]{0,7})(\.(0|[1-9][0-9]{0,7})){2}\z")
+            : target.Length != 0)
+            throw new ArgumentException("Invalid update target.", nameof(target));
+        using HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
+        {
+            BaseAddress = new Uri($"http://127.0.0.1:{otaForward.BoundPort}/"),
+            Timeout = TimeSpan.FromSeconds(8),
+            MaxResponseContentBufferSize = 4096,
+        };
+        using JsonDocument challenge = JsonDocument.Parse(await http.GetByteArrayAsync("challenge", cancellation));
+        string nonce = challenge.RootElement.GetProperty("nonce").GetString() ?? "";
+        if (nonce.Length != 64 || !nonce.All(Uri.IsHexDigit))
+            throw new InvalidOperationException("The box returned an invalid update challenge.");
+
+        var algorithm = key.HostKeyAlgorithms.Single(item => item.Name == "ssh-ed25519");
+        byte[] signature = algorithm.Sign(Encoding.ASCII.GetBytes($"clawbox-ota-request-v1\0{nonce}\0{operation}\0{target}"));
+        int offset = 0;
+        string algorithmName = Encoding.ASCII.GetString(WirelessProtocol.ReadBlob(signature, ref offset));
+        byte[] proof = WirelessProtocol.ReadBlob(signature, ref offset);
+        if (algorithmName != "ssh-ed25519" || proof.Length != 64 || offset != signature.Length)
+            throw new InvalidOperationException("The pairing key could not sign the update request.");
+
+        using StringContent request = new(JsonSerializer.Serialize(new
+        {
+            nonce,
+            key = "ssh-ed25519 " + Convert.ToBase64String(algorithm.Data),
+            proof = Convert.ToBase64String(proof),
+            target,
+        }), Encoding.UTF8, "application/json");
+        using HttpResponseMessage response = await http.PostAsync(operation, request, cancellation);
+        if (response.StatusCode != System.Net.HttpStatusCode.Conflict) response.EnsureSuccessStatusCode();
+        using JsonDocument result = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancellation));
+        if (operation == "release" && probeGateway)
+        {
+            bool healthy = false;
+            try
+            {
+                using HttpResponseMessage probe = await http.GetAsync($"http://127.0.0.1:{LocalPort}/health", cancellation);
+                healthy = probe.IsSuccessStatusCode;
+            }
+            catch (HttpRequestException) { }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { }
+            return JsonSerializer.SerializeToElement(new
+            {
+                release = result.RootElement.GetProperty("release").GetString(),
+                channel = result.RootElement.GetProperty("channel").GetString(),
+                phase = result.RootElement.GetProperty("phase").GetString(),
+                boxIdentity,
+                healthy,
+            });
+        }
+        return result.RootElement.Clone();
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         try { if (forward.IsStarted) forward.Stop(); } catch (Exception error) when (error is SshException or SocketException or ObjectDisposedException) { }
+        try { if (otaForward.IsStarted) otaForward.Stop(); } catch (Exception error) when (error is SshException or SocketException or ObjectDisposedException) { }
         try { if (client.IsConnected) client.Disconnect(); }
         catch (Exception error) when (error is SshException or SocketException or ObjectDisposedException) { }
-        finally { client.Dispose(); forward.Dispose(); key.Dispose(); }
+        finally { client.Dispose(); forward.Dispose(); otaForward.Dispose(); key.Dispose(); }
     }
 }

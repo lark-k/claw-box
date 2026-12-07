@@ -14,6 +14,7 @@ export interface BoxInjected {
   hooks: { box: ConfigForm<BoxSettings> }
   save: (host: string, port: number, revision: number) => Promise<boolean>
   call?: (request: Record<string, unknown>) => Promise<unknown>
+  ota?: boolean
   announceConnected?: () => void
 }
 type EditorProps = InjectFace<BoxInjected> & PropsLocale<'settings.box'>
@@ -340,10 +341,76 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
 
 export function BoxEditor({ onConnected, ...props }: EditorProps & { onConnected?: () => void }) {
   if (props.call === undefined) return <PendingBoxSettings {...props} />
-  return <DesktopBoxSetup call={props.call} t={props.t} onConnected={() => {
+  return <><DesktopBoxSetup call={props.call} t={props.t} onConnected={() => {
     props.announceConnected?.()
     onConnected?.()
-  }} />
+  }} />{props.ota && <BoxUpdates call={props.call} t={props.t} />}</>
+}
+
+type UpdateStatus = { enabled: boolean; offline?: boolean; mismatch?: boolean; phase?: string; progress?: number }
+type UpdateOffer = { desktop: string; box: string; target: string; ahead: boolean; updateDesktop: boolean; updateBox: boolean }
+
+function BoxUpdates({ call, t }: { call: NativeCall; t: EditorProps['t'] }) {
+  const [state, setState] = useState<UpdateStatus>()
+  const [offer, setOffer] = useState<UpdateOffer>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let disposed = false
+    let polling = false
+    const refresh = async () => {
+      if (polling) return
+      polling = true
+      try {
+        const value = await call({ op: 'update-state' }) as UpdateStatus
+        if (!disposed) setState(value)
+      } catch { /* Reconnection refreshes the update state. */ }
+      finally { polling = false }
+    }
+    void refresh()
+    const interval = setInterval(() => { void refresh() }, 2000)
+    return () => { disposed = true; clearInterval(interval) }
+  }, [call])
+  if (state?.enabled !== true) return null
+  const run = async (install: boolean) => {
+    setBusy(true)
+    setError('')
+    try {
+      if (install && offer !== undefined) {
+        await call({ op: 'update-install', target: offer.target })
+        setOffer(undefined)
+      } else {
+        setOffer(await call({ op: 'update-check' }) as UpdateOffer | undefined)
+      }
+    } catch {
+      setError(t('otaFailed'))
+    } finally { setBusy(false) }
+  }
+  const phases: Record<string, BoxKey> = {
+    downloading_windows: 'otaDownloadWindows', verifying_windows: 'otaVerifyWindows',
+    starting_box: 'otaStartBox', box_queued: 'otaStartBox', box_verifying: 'otaVerifyBox',
+    box_downloading: 'otaDownloadBox', box_activating: 'otaRestartBox', box_checking_health: 'otaHealth',
+    box_rolling_back: 'otaRollback', reconnecting: 'otaReconnect', installing_windows: 'otaInstallWindows',
+    succeeded: 'otaComplete', deferred: 'otaDeferred',
+  }
+  const phase = state.phase === undefined ? undefined : phases[state.phase]
+  return <div className={css.editor} aria-label={t('otaTitle')}>
+    <h3>{t(state.mismatch ? 'otaRequired' : 'otaTitle')}</h3>
+    {state.offline && <p>{t('otaManual')}</p>}
+    {offer && <div role="status">
+      <p>{t('otaWindows')}: {offer.desktop} · {t('otaBox')}: {offer.box} · {t('otaTarget')}: {offer.target}</p>
+      <p>{t(offer.ahead ? 'otaAhead' : offer.updateBox
+        ? (offer.updateDesktop ? 'otaBoth' : 'otaBoxOnly')
+        : (offer.updateDesktop ? 'otaWindowsOnly' : 'otaCurrent'))}</p>
+    </div>}
+    {phase !== undefined && <p role="status">{t(phase)}{state.phase === 'downloading_windows' && state.progress !== undefined && ` ${Math.round(state.progress)}%`}</p>}
+    {error && <p role="alert">{error}</p>}
+    <div className={css.actions}>
+      <Button disabled={busy || state.offline} onClick={() => { void run(false) }}>{t('otaCheck')}</Button>
+      {offer && !offer.ahead && (offer.updateBox || offer.updateDesktop) &&
+        <Button variant="primary" disabled={busy || state.offline} onClick={() => { void run(true) }}>{t('otaInstall')}</Button>}
+    </div>
+  </div>
 }
 
 export function QuantumBoxSection({ close, ...props }: EditorProps & PropsRuntime<'settings.section'>) {
@@ -358,6 +425,21 @@ type BoxToastProps = PropsRuntime<'shell.overlay'> & PropsLocale<'settings.box'>
 export function QuantumBoxToast({ useNotice, dismiss, t }: BoxToastProps) {
   const shown = useNotice(value => value)
   return shown === 0 ? null : <Toast key={shown} text={t('connectedNotice')} tone="success" onDone={() => dismiss(shown)} />
+}
+
+type UpdateRequiredProps = PropsRuntime<'shell.overlay'> & PropsLocale<'settings.box'> & InjectFace<{
+  hooks: { updateRequired: HostObservable<boolean> }
+  call: NativeCall
+}>
+
+export function QuantumUpdateRequired({ useUpdateRequired, call, t }: UpdateRequiredProps) {
+  const required = useUpdateRequired(value => value)
+  const [dismissed, setDismissed] = useState(false)
+  useEffect(() => { if (!required) setDismissed(false) }, [required])
+  if (!required || dismissed) return null
+  return <Modal open title={t('otaRequired')} closeLabel={t('close')} onClose={() => setDismissed(true)} className={css.dialog as string}>
+    <BoxUpdates call={call} t={t} />
+  </Modal>
 }
 
 /** The More menu never calls account APIs or opens a platform login URL. */

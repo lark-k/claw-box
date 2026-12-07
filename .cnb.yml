@@ -1,0 +1,17 @@
+main:
+  web_trigger_ota_pilot:
+    - name: Build and publish OTA pilot
+      runner:
+        tags:
+          - clawbox-ota-windows
+      stages:
+        - name: Build, sign and publish
+          script: pwsh -NoProfile -File scripts/release/Invoke-OtaRelease.ps1 -Channel Pilot
+  web_trigger_ota_stable:
+    - name: Promote tested OTA artifacts
+      runner:
+        tags:
+          - clawbox-ota-windows
+      stages:
+        - name: Sign and publish stable metadata
+          script: pwsh -NoProfile -File scripts/release/Invoke-OtaRelease.ps1 -Channel Stable

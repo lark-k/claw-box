@@ -3,13 +3,15 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
 
-const operations = new Set(['status', 'models', 'verify-model', 'reconnect', 'disconnect', 'discover', 'current-wifi', 'pair-wired', 'pair-wireless'])
+const operations = new Set(['status', 'models', 'verify-model', 'reconnect', 'disconnect', 'discover', 'current-wifi', 'pair-wired', 'pair-wireless', 'ota-release', 'ota-status', 'ota-start'])
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
 
 export class QuantumCompanion {
   private child: ChildProcessWithoutNullStreams | undefined
   private next = 0
   private pending = new Map<string, Pending>()
+
+  constructor(private readonly otaRelease?: string) {}
 
   async call(value: unknown): Promise<unknown> {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Invalid box request')
@@ -37,7 +39,10 @@ export class QuantumCompanion {
   private start(): ChildProcessWithoutNullStreams {
     if (this.child !== undefined && !this.child.killed && this.child.exitCode === null) return this.child
     const executable = process.env.QUANTUM_BOX_COMPANION ?? join(process.resourcesPath, 'quantum-box', 'QuantumBoxCompanion.exe')
-    const child = spawn(executable, [], { windowsHide: true, stdio: 'pipe' })
+    const child = spawn(executable, [], {
+      windowsHide: true, stdio: 'pipe',
+      env: { ...process.env, QUANTUM_OTA_DESKTOP_RELEASE: this.otaRelease },
+    })
     this.child = child
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     lines.on('line', (line) => {

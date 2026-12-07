@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore the last confirmed ClawBox release before starting services
+Before=clawbox-network.service quantum-model-gateway.service clawbox-ota.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/clawbox-ota/control/service.py --restore-before-boot
+RemainAfterExit=true
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/clawbox-ota
+
+[Install]
+RequiredBy=clawbox-network.service quantum-model-gateway.service clawbox-ota.service
