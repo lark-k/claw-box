@@ -319,6 +319,28 @@ it('shows setup completion in the chat dialog and waits for Done', async () => {
   expect(screen.getByText('Current conversation')).toBe(conversation)
 })
 
+it('keeps OTA checks available while waiting for pairing confirmation', async () => {
+  const call = vi.fn(async ({ op }: Record<string, unknown>) => {
+    if (op === 'update-state') return { enabled: true }
+    if (op === 'update-check') return {
+      desktop: '1.2.3', box: '1.2.3', target: '1.2.3',
+      ahead: false, updateDesktop: false, updateBox: false,
+    }
+    return { connected: op === 'pair-wired' || op === 'prepare-models', modelReady: op === 'prepare-models' }
+  })
+  render(<QuantumBoxMenu {...desktopProps(call)} ota
+    wide settingsOpen={false} openSettings={vi.fn()} openOnboarding={vi.fn()} />)
+  await openBoxDialog()
+  pairWired()
+  const dialog = screen.getByRole('dialog', { name: zh.title })
+  await within(dialog).findByRole('heading', { name: zh.setupComplete })
+  fireEvent.click(within(dialog).getByRole('button', { name: zh.otaCheck }))
+  await within(dialog).findByText(zh.otaCurrent)
+  expect(call).toHaveBeenCalledWith({ op: 'update-check' })
+  fireEvent.click(within(dialog).getByRole('button', { name: zh.finish }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
 it('automatically searches for wireless boxes and closes Settings on Done', async () => {
   let finishSearch!: (devices: { address: string; name: string }[]) => void
   const discovery = new Promise<{ address: string; name: string }[]>(resolve => { finishSearch = resolve })
@@ -509,6 +531,7 @@ integrated('Quantum registers box UI without account streams, login or official 
   expect(c.ctx.slots.entries('settings.onboarding').some(entry => entry.options.id === 'deepseek-official')).toBe(false)
   expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'desktop-onboarding')).toBe(false)
   expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'quantum-box.connected')).toBe(false)
+  expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'quantum-box.update-required')).toBe(true)
   expect(c.mock.streams.end('account/watch')).toBe(0)
   const entry = c.ctx.slots.entries('settings.launcher')[0]!
   expect(entry.component).toBe(QuantumBoxMenu)

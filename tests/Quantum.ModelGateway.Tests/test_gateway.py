@@ -78,6 +78,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.request(token='wrong').status, 401)
         self.assertFalse(hasattr(self.model, 'received'))
 
+    def test_ota_gateway_only_relays_matching_desktop_release(self):
+        self.relay.release = "1.2.0"
+        for path in ("/v1/chat/completions", "/app/1.1.0/v1/chat/completions"):
+            self.assertEqual(self.request(path=path).status, 409)
+        self.assertFalse(hasattr(self.model, 'received'))
+        response = self.request(path="/app/1.2.0/v1/chat/completions")
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'tool_calls', response.readline())
+        self.model.release.set()
+        self.assertIn(b'[DONE]', response.read())
+
+    def test_local_health_does_not_require_upstream_models(self):
+        self.model.status = 503
+        connection = http.client.HTTPConnection('127.0.0.1', self.relay.server_port, timeout=3)
+        self.addCleanup(connection.close)
+        connection.request('GET', '/health')
+        self.assertEqual(connection.getresponse().status, 200)
+        self.assertFalse(hasattr(self.model, 'received'))
+
     def test_individual_client_credentials_can_be_revoked(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'clients.json'

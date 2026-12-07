@@ -36,6 +36,10 @@ public sealed class QuantumBoxConnection : IDisposable
     private QuantumModelTunnel? tunnel;
     private Profile? profile;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly string? desktopRelease = Environment.GetEnvironmentVariable("QUANTUM_OTA_DESKTOP_RELEASE");
+    private static readonly bool otaEnabled = desktopRelease is not null &&
+        Regex.IsMatch(desktopRelease, @"\A(0|[1-9][0-9]{0,7})(\.(0|[1-9][0-9]{0,7})){2}\z");
+    private static string GatewayApi => otaEnabled ? $"/app/{desktopRelease}/v1" : "/v1";
 
     public QuantumBoxConnection(string? directory = null)
     {
@@ -59,13 +63,21 @@ public sealed class QuantumBoxConnection : IDisposable
             ssh ? profile?.Token : null, profile?.ContextWindow, ssh ? "wifi" : null);
     }
 
+    public Task<JsonElement> UpdateRequest(string operation, string target, CancellationToken cancellation, string? expectedBox = null)
+    {
+        QuantumModelTunnel current = tunnel ?? throw new InvalidOperationException("The box update connection is unavailable.");
+        if (expectedBox is not null && !string.Equals(profile?.Fingerprint, expectedBox, StringComparison.Ordinal))
+            throw new InvalidOperationException("The selected box changed.");
+        return current.UpdateRequest(operation, target, cancellation);
+    }
+
     // Discovery is performed through the authenticated SSH tunnel; no server credential reaches Windows.
     public async Task<string[]> ListModels(CancellationToken cancellation)
     {
         QuantumModelTunnel current = tunnel ?? throw new InvalidOperationException("盒子未连接。");
         Profile active = profile ?? throw new InvalidOperationException("盒子未连接。");
         using HttpClient http = CreateGatewayClient(active, TimeSpan.FromSeconds(20), 1024 * 1024);
-        using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{current.LocalPort}/v1/models", cancellation);
+        using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{current.LocalPort}{GatewayApi}/models", cancellation);
         response.EnsureSuccessStatusCode();
         byte[] bytes = await response.Content.ReadAsByteArrayAsync(cancellation);
         if (bytes.Length > 1024 * 1024) throw new InvalidOperationException("盒子模型列表过大。");
@@ -93,7 +105,7 @@ public sealed class QuantumBoxConnection : IDisposable
         }), Encoding.UTF8, "application/json");
         try
         {
-            using HttpResponseMessage response = await http.PostAsync($"http://127.0.0.1:{current.LocalPort}/v1/chat/completions", request, cancellation);
+            using HttpResponseMessage response = await http.PostAsync($"http://127.0.0.1:{current.LocalPort}{GatewayApi}/chat/completions", request, cancellation);
             response.EnsureSuccessStatusCode();
             if (!HasCompletedModelProbe(await response.Content.ReadAsStringAsync(cancellation)))
                 throw new JsonException();
@@ -228,13 +240,23 @@ public sealed class QuantumBoxConnection : IDisposable
         try
         {
             await candidate.Connect(cancellation);
-            using HttpClient http = CreateGatewayClient(next, TimeSpan.FromSeconds(15), 1024 * 1024);
             try
             {
-                using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{candidate.LocalPort}/v1/models", cancellation);
-                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                    throw new RuntimeStartupException(StartupFailureKind.Authentication, "盒子模型服务拒绝了当前电脑的授权。");
-                response.EnsureSuccessStatusCode();
+                if (otaEnabled)
+                {
+                    // The update service stays available across a version mismatch and while the gateway restarts.
+                    await candidate.UpdateRequest("release", "", cancellation, probeGateway: false);
+                }
+                else
+                {
+                    using HttpClient http = CreateGatewayClient(next, TimeSpan.FromSeconds(15), 1024 * 1024);
+                    using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{candidate.LocalPort}/v1/models", cancellation);
+                    response.EnsureSuccessStatusCode();
+                }
+            }
+            catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                throw new RuntimeStartupException(StartupFailureKind.Authentication, "盒子服务拒绝了当前电脑的授权。");
             }
             catch (Exception error) when (error is HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError } ||
                                          error is OperationCanceledException && !cancellation.IsCancellationRequested)

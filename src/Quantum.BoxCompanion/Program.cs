@@ -18,6 +18,9 @@ while (await Console.In.ReadLineAsync() is string line)
         object result = op switch
         {
             "status" => Describe(box.GetStatus()),
+            "ota-release" => await box.UpdateRequest("release", "", timeout.Token),
+            "ota-status" => await box.UpdateRequest("status", "", timeout.Token, Text(request, "boxIdentity")),
+            "ota-start" => await box.UpdateRequest("start", Text(request, "target"), timeout.Token, Text(request, "boxIdentity")),
             "models" => await box.ListModels(timeout.Token),
             "verify-model" => await box.VerifyModel(Text(request, "model"), timeout.Token),
             "reconnect" => Describe(await box.Reconnect(timeout.Token)),
