@@ -273,7 +273,7 @@ it('prevents saving before settings load or when writes are unavailable', () => 
 function desktopProps(call: NonNullable<BoxInjected['call']>) {
   return {
     ...globals, useBox: <T,>(selector: (value: ConfigFormSnapshot<BoxSettings>) => T) => selector(ready),
-    save: vi.fn(async () => true), call, t: makeTranslate(zh), announceConnected: vi.fn(),
+    save: vi.fn(async () => true), call, t: makeTranslate(zh),
   }
 }
 
@@ -288,7 +288,7 @@ function pairWired() {
   fireEvent.click(screen.getByRole('button', { name: zh.connect }))
 }
 
-it('keeps the chat dialog open until the model is ready, then announces success once', async () => {
+it('shows setup completion in the chat dialog and waits for Done', async () => {
   let finish!: (value: unknown) => void
   const selected = new Promise(resolve => { finish = resolve })
   const call = vi.fn(async (request: Record<string, unknown>) => {
@@ -307,14 +307,41 @@ it('keeps the chat dialog open until the model is ready, then announces success 
   expect((screen.getByRole('progressbar', { name: zh.connectionProgress }) as HTMLProgressElement).value).toBe(2)
   expect(call).toHaveBeenCalledWith({ op: 'pair-wired', host: '192.168.137.2', port: 22, password: 'test-password' })
   expect(screen.getByRole('dialog', { name: zh.title })).toBeTruthy()
-  expect(props.announceConnected).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: zh.finish })).toBeNull()
   await act(async () => { finish({ connected: true, modelReady: true }) })
+  const dialog = screen.getByRole('dialog', { name: zh.title })
+  const heading = within(dialog).getByRole('heading', { name: zh.setupComplete })
+  expect(document.activeElement).toBe(heading)
+  expect(within(dialog).getByText(zh.setupCompleteDescription)).toBeTruthy()
+  expect(within(dialog).queryByText(zh.preparingModel)).toBeNull()
+  fireEvent.click(within(dialog).getByRole('button', { name: zh.finish }))
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(screen.getByText('Current conversation')).toBe(conversation)
-  expect(props.announceConnected).toHaveBeenCalledTimes(1)
 })
 
-it('automatically searches for wireless boxes and closes Settings when ready', async () => {
+it('keeps OTA checks available while waiting for pairing confirmation', async () => {
+  const call = vi.fn(async ({ op }: Record<string, unknown>) => {
+    if (op === 'update-state') return { enabled: true }
+    if (op === 'update-check') return {
+      desktop: '1.2.3', box: '1.2.3', target: '1.2.3',
+      ahead: false, updateDesktop: false, updateBox: false,
+    }
+    return { connected: op === 'pair-wired' || op === 'prepare-models', modelReady: op === 'prepare-models' }
+  })
+  render(<QuantumBoxMenu {...desktopProps(call)} ota
+    wide settingsOpen={false} openSettings={vi.fn()} openOnboarding={vi.fn()} />)
+  await openBoxDialog()
+  pairWired()
+  const dialog = screen.getByRole('dialog', { name: zh.title })
+  await within(dialog).findByRole('heading', { name: zh.setupComplete })
+  fireEvent.click(within(dialog).getByRole('button', { name: zh.otaCheck }))
+  await within(dialog).findByText(zh.otaCurrent)
+  expect(call).toHaveBeenCalledWith({ op: 'update-check' })
+  fireEvent.click(within(dialog).getByRole('button', { name: zh.finish }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('automatically searches for wireless boxes and closes Settings on Done', async () => {
   let finishSearch!: (devices: { address: string; name: string }[]) => void
   const discovery = new Promise<{ address: string; name: string }[]>(resolve => { finishSearch = resolve })
   const call = vi.fn(async (request: Record<string, unknown>) => {
@@ -344,9 +371,11 @@ it('automatically searches for wireless boxes and closes Settings when ready', a
   expect((screen.getByLabelText(zh.selectBox) as HTMLSelectElement).value).toBe('42')
   fireEvent.change(screen.getByLabelText(zh.wifiPassword), { target: { value: 'test-password' } })
   fireEvent.click(screen.getByRole('button', { name: zh.connect }))
-  await waitFor(() => expect(close).toHaveBeenCalledTimes(1))
+  const done = await screen.findByRole('button', { name: zh.finish })
+  expect(close).not.toHaveBeenCalled()
   expect(call).toHaveBeenCalledWith({ op: 'pair-wireless', address: '42', port: 22, wifi: { password: 'test-password' } })
-  expect(props.announceConnected).toHaveBeenCalledTimes(1)
+  fireEvent.click(done)
+  expect(close).toHaveBeenCalledTimes(1)
 })
 
 it('defaults to the strongest box and preserves a manual choice while it is still discoverable', async () => {
@@ -439,7 +468,7 @@ it('keeps a pairing failure on the connection step and clears the password', asy
   expect((await screen.findByRole('alert')).textContent).toBe(zh.connectionFailed)
   expect((screen.getByLabelText(zh.adminPassword) as HTMLInputElement).value).toBe('')
   expect(screen.getByRole('button', { name: zh.retry })).toBeTruthy()
-  expect(props.announceConnected).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: zh.finish })).toBeNull()
 })
 
 it('retries model preparation without repeating pairing', async () => {
@@ -450,16 +479,16 @@ it('retries model preparation without repeating pairing', async () => {
   })
   const props = desktopProps(call)
   render(<BoxEditor {...props} />)
-  expect(props.announceConnected).not.toHaveBeenCalled()
   pairWired()
   expect((await screen.findByRole('alert')).textContent).toBe(zh.noModels)
+  expect(screen.queryByRole('button', { name: zh.finish })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: zh.retry }))
-  await waitFor(() => expect(props.announceConnected).toHaveBeenCalledTimes(1))
+  await screen.findByRole('heading', { name: zh.setupComplete })
   expect(call.mock.calls.filter(([request]) => request.op === 'pair-wired')).toHaveLength(1)
   expect(attempts).toBe(2)
 })
 
-it('does not announce a background connection or a result after manual close', async () => {
+it('shows completion only for an active setup', async () => {
   let finish!: (value: unknown) => void
   const selected = new Promise(resolve => { finish = resolve })
   const call = vi.fn(async (request: Record<string, unknown>) => {
@@ -470,13 +499,13 @@ it('does not announce a background connection or a result after manual close', a
   render(<QuantumBoxMenu {...props} wide settingsOpen={false} openSettings={vi.fn()} openOnboarding={vi.fn()} />)
   await openBoxDialog()
   await screen.findByText(zh.connected)
-  expect(props.announceConnected).not.toHaveBeenCalled()
+  expect(screen.queryByRole('heading', { name: zh.setupComplete })).toBeNull()
   pairWired()
   await screen.findByText(zh.preparingModel)
   fireEvent.click(screen.getByRole('button', { name: zh.close }))
   await act(async () => { finish({ connected: true, modelReady: true }) })
   expect(screen.queryByRole('dialog')).toBeNull()
-  expect(props.announceConnected).not.toHaveBeenCalled()
+  expect(screen.queryByRole('heading', { name: zh.setupComplete })).toBeNull()
 })
 
 it('offers box configuration instead of login and closes the dialog', async () => {
@@ -501,6 +530,8 @@ integrated('Quantum registers box UI without account streams, login or official 
   expect(c.ctx.slots.entries('settings.section').some(entry => entry.options.id === 'account')).toBe(false)
   expect(c.ctx.slots.entries('settings.onboarding').some(entry => entry.options.id === 'deepseek-official')).toBe(false)
   expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'desktop-onboarding')).toBe(false)
+  expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'quantum-box.connected')).toBe(false)
+  expect(c.ctx.slots.entries('shell.overlay').some(entry => entry.options.id === 'quantum-box.update-required')).toBe(true)
   expect(c.mock.streams.end('account/watch')).toBe(0)
   const entry = c.ctx.slots.entries('settings.launcher')[0]!
   expect(entry.component).toBe(QuantumBoxMenu)

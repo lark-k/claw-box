@@ -10,7 +10,7 @@ import type { BoxSettings } from '../box-settings.ts'
 import { validBoxHost } from '../box-settings.ts'
 import { en, zh, type BoxKey } from './box-locales.ts'
 import { boxAutomaticRoute, orderedBoxModels } from './box-routing-policy.ts'
-import { QuantumBoxMenu, QuantumBoxSection, QuantumBoxToast, QuantumUpdateRequired, type BoxInjected } from './QuantumBox.tsx'
+import { QuantumBoxMenu, QuantumBoxSection, QuantumUpdateRequired, type BoxInjected } from './QuantumBox.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap { 'settings.box': BoxKey }
@@ -53,9 +53,7 @@ export function applyQuantumBox(ctx: Context): void {
   ctx.effect(() => ctx.locale.register('settings.box', { en, zh, ja: en, es: en, fr: en, de: en, ru: en, pt: en }), 'quantum: box copy')
   const t = ctx.locale.bind('settings.box')
   const form = ctx.configForms.get<BoxSettings>('ui-settings-account')
-  const notice = createSnapshotStore(0)
   const updateRequired = createSnapshotStore(false)
-  let noticeSequence = 0
   let active: BoxConnection | undefined
   let modelReady = false
   let setupVerificationPending = false
@@ -268,7 +266,6 @@ export function applyQuantumBox(ctx: Context): void {
     hooks: { box: form },
     ...(getBridge() === undefined ? {} : { call }),
     ...(getBridge()?.ota === true ? { ota: true } : {}),
-    announceConnected: () => { notice.set(++noticeSequence) },
     save: (host, port, revision) => {
       if (!validBoxHost(host) || !Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(false)
       return form.mutate([{ op: 'set', path: ['boxHost'], value: host }, { op: 'set', path: ['boxSshPort'], value: port }], revision)
@@ -284,10 +281,6 @@ export function applyQuantumBox(ctx: Context): void {
     const timer = setInterval(check, pollInterval)
     return () => { clearInterval(timer) }
   }, 'quantum: reconnect box')
-  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-    name: 'shell.overlay', id: 'quantum-box.connected', locale: 'settings.box',
-    inject: () => ({ hooks: { notice }, dismiss: (shown: number) => { if (shown === notice.getSnapshot()) notice.set(0) } }),
-  }, QuantumBoxToast))
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'quantum-box.update-required', locale: 'settings.box',
     inject: () => ({ hooks: { updateRequired }, call }),

@@ -1,6 +1,6 @@
 /** Quantum's pending device connection surface replaces the official account UI. */
 import { useEffect, useId, useRef, useState } from 'react'
-import { Button, Input, Menu, Modal, Toast, IconChevronRightOutlineRegular, IconEllipsisOutlineMedium, IconLinkOutlineRegular, IconSettingsOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, Menu, Modal, IconChevronRightOutlineRegular, IconEllipsisOutlineMedium, IconLinkOutlineRegular, IconSettingsOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { BoxSettings } from '../box-settings.ts'
@@ -15,7 +15,6 @@ export interface BoxInjected {
   save: (host: string, port: number, revision: number) => Promise<boolean>
   call?: (request: Record<string, unknown>) => Promise<unknown>
   ota?: boolean
-  announceConnected?: () => void
 }
 type EditorProps = InjectFace<BoxInjected> & PropsLocale<'settings.box'>
 
@@ -69,7 +68,7 @@ function PendingBoxSettings({ useBox, save, t }: EditorProps) {
 
 type NativeCall = NonNullable<BoxInjected['call']>
 type BoxStatus = { connected: boolean; modelReady?: boolean }
-type SetupStep = 'method' | 'connect' | 'models'
+type SetupStep = 'method' | 'connect' | 'models' | 'complete'
 type ConnectionMode = 'wired' | 'wireless'
 type Device = { address: string; name: string }
 const steps: { id: SetupStep; label: BoxKey }[] = [
@@ -95,7 +94,7 @@ function getStatus(value: unknown): BoxStatus | undefined {
 }
 
 function StepIndicator({ step, t }: { step: SetupStep; t: EditorProps['t'] }) {
-  const current = steps.findIndex(item => item.id === step)
+  const current = step === 'complete' ? steps.length : steps.findIndex(item => item.id === step)
   return <ol className={css.steps}>
     {steps.map(({ id, label }, index) => <li key={id} aria-current={id === step ? 'step' : undefined}
       className={index < current ? css.completedStep : undefined}>
@@ -105,7 +104,7 @@ function StepIndicator({ step, t }: { step: SetupStep; t: EditorProps['t'] }) {
   </ol>
 }
 
-function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: EditorProps['t']; onConnected: () => void }) {
+function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorProps['t']; onFinish?: () => void }) {
   const [step, setStep] = useState<SetupStep>('method')
   const [mode, setMode] = useState<ConnectionMode>()
   const [status, setStatus] = useState<BoxStatus>()
@@ -123,6 +122,11 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
   const lifetime = useRef<AbortController>()
   const running = useRef(false)
   const revision = useRef(0)
+  const completionHeading = useRef<HTMLHeadingElement>(null)
+
+  useEffect(() => {
+    if (step === 'complete') completionHeading.current?.focus()
+  }, [step])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -213,7 +217,7 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
       }
       if (result?.modelReady !== true) throw new Error(t('prepareModelFailed'))
       setStatus(result)
-      onConnected()
+      setStep('complete')
     } catch (cause) {
       if (!signal.aborted) showError(cause, 'prepareModelFailed')
     }
@@ -234,6 +238,17 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
     setStatus(result)
     await prepare(signal)
   })
+
+  if (step === 'complete') return <div className={css.editor}>
+    <StepIndicator step={step} t={t} />
+    <div className={css.completion}>
+      <h3 ref={completionHeading} tabIndex={-1} aria-describedby={`${fieldId}-complete`}>{t('setupComplete')}</h3>
+      <p id={`${fieldId}-complete`}>{t('setupCompleteDescription')}</p>
+    </div>
+    <div className={css.actions}>
+      <Button type="button" variant="primary" onClick={onFinish}>{t('finish')}</Button>
+    </div>
+  </div>
 
   const busy = activity !== undefined
   const scanning = activity === 'scanning'
@@ -339,12 +354,12 @@ function DesktopBoxSetup({ call, t, onConnected }: { call: NativeCall; t: Editor
   </div>
 }
 
-export function BoxEditor({ onConnected, ...props }: EditorProps & { onConnected?: () => void }) {
+export function BoxEditor({ onFinish, ...props }: EditorProps & { onFinish?: () => void }) {
   if (props.call === undefined) return <PendingBoxSettings {...props} />
-  return <><DesktopBoxSetup call={props.call} t={props.t} onConnected={() => {
-    props.announceConnected?.()
-    onConnected?.()
-  }} />{props.ota && <BoxUpdates call={props.call} t={props.t} />}</>
+  return <>
+    <DesktopBoxSetup call={props.call} t={props.t} onFinish={onFinish} />
+    {props.ota && <BoxUpdates call={props.call} t={props.t} />}
+  </>
 }
 
 type UpdateStatus = { enabled: boolean; offline?: boolean; mismatch?: boolean; phase?: string; progress?: number }
@@ -414,17 +429,7 @@ function BoxUpdates({ call, t }: { call: NativeCall; t: EditorProps['t'] }) {
 }
 
 export function QuantumBoxSection({ close, ...props }: EditorProps & PropsRuntime<'settings.section'>) {
-  return <section className={css.section} aria-label={props.t('title')}><BoxEditor {...props} onConnected={close} /></section>
-}
-
-type BoxToastProps = PropsRuntime<'shell.overlay'> & PropsLocale<'settings.box'> & InjectFace<{
-  hooks: { notice: HostObservable<number> }
-  dismiss: (shown: number) => void
-}>
-
-export function QuantumBoxToast({ useNotice, dismiss, t }: BoxToastProps) {
-  const shown = useNotice(value => value)
-  return shown === 0 ? null : <Toast key={shown} text={t('connectedNotice')} tone="success" onDone={() => dismiss(shown)} />
+  return <section className={css.section} aria-label={props.t('title')}><BoxEditor {...props} onFinish={close} /></section>
 }
 
 type UpdateRequiredProps = PropsRuntime<'shell.overlay'> & PropsLocale<'settings.box'> & InjectFace<{
@@ -466,7 +471,7 @@ export function QuantumBoxMenu({ wide, openSettings, settingsShortcut, ...props 
         else setDialog(true)
       }} />
     <Modal open={dialog} title={t('title')} closeLabel={t('close')} onClose={() => setDialog(false)} className={css.dialog as string}>
-      {dialog && <BoxEditor {...props} onConnected={() => setDialog(false)} />}
+      {dialog && <BoxEditor {...props} onFinish={() => setDialog(false)} />}
     </Modal>
   </div>
 }
