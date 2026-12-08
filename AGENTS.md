@@ -1,6 +1,6 @@
 # Repository instructions
 
-- Work directly on the user's main branch. Do not create branches unless explicitly requested.
+- Work on the currently checked-out branch. Switch branches or create a branch only when explicitly requested.
 
 - Read README.md and relevant architecture/API documents before changing behavior.
 - Source belongs in src/, tests in tests/, architecture and runbooks in docs/, automation in scripts/.
