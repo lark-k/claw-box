@@ -59,10 +59,28 @@ class Owners:
  def join_secret(self): return bytes(range(32))
  def join(self,key): self.values.add(key)
 class Network:
- def status(self): return {'connected':True,'addresses':['192.0.2.2']}
-server=Service(Ed25519PrivateKey.generate(),Owners(),Network())
+ interrupted=0
+ def status(self):
+  status={'connected':True,'addresses':['192.0.2.2']}
+  if self.interrupted: status.update(ssid='Test Wi-Fi',ssid_bytes='dGVzdA==')
+  return status
+ def scan(self): return {'networks':[{'ssid':'Test Wi-Fi','ssid_bytes':'dGVzdA==','strength':100,'security':'open'}]}
+ def configure(self,request):
+  self.interrupted+=1
+  server.owners.values.discard(server.sessions['fixture'].owner)
+  raise ProtocolError('session_expired')
+class Model:
+ def setup(self,key): return {'model':'test-model','token':'t'*32,'port':18792}
+server=Service(Ed25519PrivateKey.generate(),Owners(),Network(),model=Model())
 for line in sys.stdin:
- try: print(json.dumps(server.exchange('fixture',json.loads(line))),flush=True)
+ try:
+  message=json.loads(line)
+  if message.get('fixture')=='forget':
+   server.owners.values.remove(message['key'])
+   print('{}',flush=True)
+  elif message.get('fixture')=='wifi_writes':
+   print(json.dumps(server.network.interrupted),flush=True)
+  else: print(json.dumps(server.exchange('fixture',message)),flush=True)
  except ProtocolError as e: print(json.dumps({'error':e.code}),flush=True)
 """);
             using Process process = Process.Start(start)!;
@@ -89,9 +107,92 @@ for line in sys.stdin:
             JsonElement secondAuth = second.Accept(await Exchange(second.Hello));
             Assert.True(second.Decrypt(await Exchange(secondAuth)).GetProperty("authenticated").GetBoolean());
             Assert.True(second.Decrypt(await Exchange(second.Encrypt(WirelessProtocol.Element(new { op = "status" })))).GetProperty("connected").GetBoolean());
+
+            string fingerprint = client.Identity;
+            string secondOwner = second.Hello.GetProperty("owner").GetString()!;
+            List<string> modes = [];
+            int proofs = 0;
+            bool corruptSignature = false;
+            bool refuseOpen = false;
+            async Task<JsonElement> PairingExchange(JsonElement value)
+            {
+                if (!value.TryGetProperty("op", out _))
+                {
+                    proofs++;
+                    return await Exchange(value);
+                }
+                string mode = value.GetProperty("mode").GetString()!;
+                modes.Add(mode);
+                if (refuseOpen && mode == "open") return WirelessProtocol.Element(new { error = "not_owner" });
+                JsonElement response = await Exchange(value);
+                return corruptSignature && mode == "open"
+                    ? WirelessProtocol.Element(new { transcript = response.GetProperty("transcript"), signature = Convert.ToBase64String(new byte[64]) })
+                    : response;
+            }
+            bool changeAdvertisementOnRepair = false;
+            Task<IWirelessLink> Connect(ulong address, CancellationToken _)
+            {
+                Assert.Equal(1UL, address);
+                string advertised = changeAdvertisementOnRepair && modes.Count > 0 ? "another-box" : fingerprint;
+                return Task.FromResult<IWirelessLink>(new TestWirelessLink(advertised, PairingExchange));
+            }
+            Task<QuantumBoxPairingResult> Pair(string path, bool selected)
+                => QuantumBoxPairing.PairWireless(1, path, fingerprint, null, deadline.Token, null, selected, Connect);
+            Task<JsonElement> Forget()
+                => Exchange(WirelessProtocol.Element(new { fixture = "forget", key = secondOwner }));
+
+            foreach (bool selected in new[] { false, true })
+            {
+                await Forget();
+                modes.Clear();
+                proofs = 0;
+                QuantumBoxPairingResult repaired = await Pair(secondKey, selected);
+                Assert.Equal("test-model", repaired.Model);
+                Assert.Equal(fingerprint, repaired.Fingerprint);
+                Assert.Equal(new[] { "resume", "open" }, modes);
+                Assert.Equal(3, proofs); // Authentication, status and model bootstrap only.
+            }
+
+            modes.Clear();
+            await Pair(key, selected: false);
+            Assert.Equal(new[] { "resume" }, modes); // The original desktop is still authorized.
+
+            modes.Clear();
+            QuantumBoxPairingResult recoveredWifi = await QuantumBoxPairing.PairWireless(1, secondKey, fingerprint, null, deadline.Token,
+                new QuantumWifiRequest("Test Wi-Fi", "", "open", "dGVzdA=="), true, Connect);
+            Assert.Equal("192.0.2.2", Assert.Single(recoveredWifi.Addresses));
+            Assert.Equal(new[] { "resume", "resume", "open" }, modes);
+            Assert.Equal(1, (await Exchange(WirelessProtocol.Element(new { fixture = "wifi_writes" }))).GetInt32());
+
+            await Forget();
+            modes.Clear();
+            proofs = 0;
+            corruptSignature = true;
+            Assert.Equal("invalid_signature", (await Assert.ThrowsAsync<WirelessException>(() => Pair(secondKey, selected: true))).Code);
+            Assert.Equal(new[] { "resume", "open" }, modes);
+            Assert.Equal(0, proofs);
+
+            modes.Clear();
+            refuseOpen = true;
+            Assert.Equal("pairing_repair_failed", (await Assert.ThrowsAsync<WirelessException>(() => Pair(secondKey, selected: false))).Code);
+            Assert.Equal(new[] { "resume", "open" }, modes);
+            Assert.Equal(0, proofs);
+
+            modes.Clear();
+            changeAdvertisementOnRepair = true;
+            Assert.Equal("identity_mismatch", (await Assert.ThrowsAsync<WirelessException>(() => Pair(secondKey, selected: true))).Code);
+            Assert.Equal(new[] { "resume" }, modes);
+            Assert.Equal(0, proofs);
             process.StandardInput.Close(); await process.WaitForExitAsync(deadline.Token); Assert.Equal(0, process.ExitCode);
         }
         finally { Directory.Delete(temporary, true); }
+    }
+
+    private sealed class TestWirelessLink(string fingerprint, Func<JsonElement, Task<JsonElement>> exchange) : IWirelessLink
+    {
+        public Task<JsonElement> Info(CancellationToken cancellation) => Task.FromResult(WirelessProtocol.Element(new { identity = fingerprint }));
+        public Task<JsonElement> Exchange(JsonElement message, CancellationToken cancellation) => exchange(message);
+        public void Dispose() { }
     }
 }
 

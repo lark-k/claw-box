@@ -17,6 +17,7 @@ public sealed class WirelessException(string code) : InvalidOperationException(M
     private static string MessageFor(string code) => code switch
     {
         "not_owner" or "already_bound" => "这台电脑尚未获得盒子授权，请使用盒子的配对信息添加此电脑。",
+        "pairing_repair_failed" => "未能自动恢复盒子配对。请将盒子放在电脑附近，并在“连接盒子”中重试。",
         "invalid_join_proof" or "join_unavailable" => "盒子配对信息无效或未启用，请核对后重试。",
         "identity_mismatch" or "invalid_signature" => "盒子身份与原配对不一致，已停止连接。换板请使用独立的更换板子入口。",
         "wifi_connection_failed" or "wifi_connection_timeout" => "未能连接 Wi-Fi，请核对密码、信号和路由器。原网络配置已保留，可重新选择网络。",
