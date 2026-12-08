@@ -243,12 +243,10 @@ After the pilot passes on real hardware, run the following in your local PowerSh
    sudo python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
      --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
      --key "$public_key" --gateway-config "$gateway_config"
-   # Confirm the networking and pairing service is active.
-   systemctl is-active clawbox-network.service
-   # Confirm the model gateway service is active.
-   systemctl is-active quantum-model-gateway.service
+   # Confirm that the applications and on-demand updater are running.
+   systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
    # Read recent service logs from this boot to check for startup errors.
-   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -b --no-pager -n 80
+   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 80
    ```
 
 3. **Install on Windows.**

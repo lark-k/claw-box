@@ -243,12 +243,10 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    sudo python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
      --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
      --key "$public_key" --gateway-config "$gateway_config"
-   # 确认盒子的网络和配对服务已运行。
-   systemctl is-active clawbox-network.service
-   # 确认模型网关服务已运行。
-   systemctl is-active quantum-model-gateway.service
+   # 检查应用服务和按需更新服务是否运行。
+   systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
    # 查看本次启动的近期服务日志，检查是否有启动错误。
-   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -b --no-pager -n 80
+   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 80
    ```
 
 3. **在 Windows 上安装。**
