@@ -27,7 +27,7 @@ The repository contains the publishing and update tools. A signed pilot on the i
   - [Qualify the pilot and inspect failures](#qualify-the-pilot-and-inspect-failures)
 - [Appendix A: Publish from the CNB web UI](#appendix-a-publish-from-the-cnb-web-ui)
 
-Choose the phase 2 procedure that matches your devices. Follow 2A for a fresh setup or 2B to bring an existing installation onto OTA.
+Choose the phase 2 procedure that matches your devices. Follow 2A for a fresh setup, 2B to redeploy an existing installation, or Phase 3 for routine application updates on a box with OTA.
 
 At the start of each new PowerShell 7.4+ session, run these two lines. PowerShell then stops the current block when a command fails.
 
@@ -270,7 +270,9 @@ After the pilot passes on real hardware, run the following in your local PowerSh
 
 ### Deploy the new version
 
-Use the box's local console and a source checkout that matches the OTA release. The commands below are for the legacy installation with both application services enabled and running. They keep the OS, SSH host keys, and NetworkManager Wi-Fi profiles. Take a restorable disk image before starting. Use a clean image if the OS lacks the required drivers or dependencies. This procedure has yet to be tested on a physical box.
+Use the box's local console and a source checkout that matches the OTA release. Use this procedure when both application services are enabled and running, including when the box already has an older OTA updater in the layout installed by `bootstrap-ota.py`. Close Quantum Harness on all paired PCs and keep it closed until the redeploy is complete. Use this procedure to replace the updater itself. For routine application updates on an OTA-equipped box, use Phase 3.
+
+The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It creates fresh OTA and pairing state. Take a restorable disk image before starting. Use a clean image if the OS lacks the required drivers or dependencies. This combined procedure has yet to be tested on physical boxes.
 
 1. **Prepare and verify the signed release.** From a repository checkout outside the legacy application directories, enter an administrator Bash shell with `sudo bash`. Fill in the stable version provided by the release operator. Keep the trusted public key outside the old application directories. The commands copy the existing gateway configuration to a private staging directory. Change `gateway_config` if operations staff supplied a replacement. If Tencent COS hosts the stable manifest, set `feed` to its public HTTPS URL and keep `artifact_base` pointed at the versioned CNB Release. Run the next two blocks in the same shell. Continue only after each succeeds.
 
@@ -309,60 +311,123 @@ Use the box's local console and a source checkout that matches the OTA release. 
    )
    ```
 
-2. **Back up the legacy installation and run OTA bootstrap.** Save the printed backup path. If any command fails after the backup path is printed, use the rollback block below. The script preserves administrator SSH keys and removes legacy ClawBox pairing entries from the live file so PCs can pair again.
+2. **Back up the current installation and run OTA bootstrap.** The commands check the installation layout and, on a box with OTA, check that the updater has finished its work. If a check fails before a backup path is printed, resolve the reported issue before continuing. Save the printed path. If a later command fails, use the rollback block below. The commands preserve administrator SSH keys and remove ClawBox pairing entries so PCs can pair again.
 
    ```bash
    (
-     # Stop on errors and restrict access to backup files.
      set -e
      umask 077
-     # Confirm both legacy units are enabled and running and that OTA has not been provisioned.
-     for unit in clawbox-network.service quantum-model-gateway.service; do
+     app_units=(clawbox-network.service quantum-model-gateway.service)
+     ota_units=(clawbox-ota.service clawbox-ota-recover.service)
+     ota_paths=(/opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota
+       "/etc/systemd/system/${ota_units[0]}" "/etc/systemd/system/${ota_units[1]}")
+     for unit in "${app_units[@]}"; do
        test "$(systemctl is-enabled "$unit")" = enabled
        systemctl is-active --quiet "$unit"
      done
-     for path in /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
-       /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service; do
-       test ! -e "$path" && test ! -L "$path" || exit 1
+
+     ota_count=0
+     for path in "${ota_paths[@]}"; do
+       if [ -e "$path" ] || [ -L "$path" ]; then
+         ota_count=$((ota_count + 1))
+       fi
      done
-     # Create a private backup and record which paths belong to the legacy installation.
+     units=("${app_units[@]}")
+     check_ota_idle() {
+       /usr/bin/python3 -B -c '
+   import json
+   from pathlib import Path
+
+   status = Path("/var/lib/clawbox-ota/status.json")
+   phase = json.loads(status.read_text(encoding="utf-8"))["phase"] if status.exists() else "idle"
+   if phase not in {"idle", "succeeded", "failed", "rolled_back", "interrupted"}:
+       raise SystemExit("OTA status requires attention: " + repr(phase))
+   '
+     }
+     if [ "$ota_count" -eq 0 ]; then
+       for unit in "${ota_units[@]}"; do
+         test "$(systemctl show -p LoadState --value "$unit")" = not-found ||
+           { printf 'Unexpected OTA unit: %s\n' "$unit" >&2; exit 1; }
+       done
+     else
+       if [ "$ota_count" -ne "${#ota_paths[@]}" ] ||
+         [ ! -f /opt/clawbox-ota/control/service.py ] ||
+         [ ! -d /opt/clawbox-ota/current/network ] ||
+         [ ! -d /opt/clawbox-ota/current/gateway ] ||
+         [ "$(readlink /opt/clawbox-network)" != /opt/clawbox-ota/current/network ] ||
+         [ "$(readlink /opt/quantum-harness)" != /opt/clawbox-ota/current/gateway ] ||
+         [ ! -f /etc/clawbox-ota/feed.json ] || [ ! -f /etc/clawbox-ota/release-key.pem ]; then
+         printf '%s\n' 'Partial or unrecognized OTA installation.' >&2
+         exit 1
+       fi
+       systemctl is-active --quiet "${ota_units[1]}"
+       test "$(systemctl is-enabled "${ota_units[1]}")" = enabled
+       units+=("${ota_units[@]}")
+       check_ota_idle
+     fi
+
+     keys=/root/.ssh/authorized_keys
+     test ! -L "$keys"
+     if [ -e "$keys" ]; then
+       test -f "$keys"
+     fi
      backup=$(mktemp -d /root/clawbox-pre-ota.XXXXXX)
      printf '%s\n' /opt/clawbox-network /opt/quantum-harness \
        /var/lib/clawbox-network /var/lib/quantum-harness \
        /etc/systemd/system/clawbox-network.service \
        /etc/systemd/system/quantum-model-gateway.service \
-       /etc/avahi/services/clawbox.service > "$backup/legacy-paths"
+       /etc/avahi/services/clawbox.service "${ota_paths[@]}" > "$backup/paths"
+     for unit in "${units[@]}"; do
+       test "$(systemctl show -p FragmentPath --value "$unit")" = "/etc/systemd/system/$unit"
+       enabled=$(systemctl show -p UnitFileState --value "$unit")
+       active=$(systemctl show -p ActiveState --value "$unit")
+       case "$enabled/$active" in
+         enabled/active|enabled/inactive|disabled/active|disabled/inactive) ;;
+         *) printf 'Unsupported unit state for %s: %s/%s\n' "$unit" "$enabled" "$active" >&2; exit 1 ;;
+       esac
+       printf '%s %s %s\n' "$unit" "$enabled" "$active"
+     done > "$backup/units"
      printf 'Migration backup: %s\n' "$backup"
-     # Stop and disable the old services before moving their files.
-     systemctl disable --now clawbox-network.service quantum-model-gateway.service
+
+     if [ "$ota_count" -ne 0 ]; then
+       systemctl stop "${ota_units[0]}"
+       check_ota_idle
+     fi
+     systemctl stop "${app_units[@]}"
+     if [ "$ota_count" -ne 0 ]; then
+       systemctl stop "${ota_units[1]}"
+     fi
+     systemctl disable "${units[@]}"
      while IFS= read -r path; do
        if [ -e "$path" ] || [ -L "$path" ]; then
          mkdir -p "$backup/old$(dirname "$path")"
-         mv -- "$path" "$backup/old$path"
+         mv -T -- "$path" "$backup/old$path"
        fi
-     done < "$backup/legacy-paths"
-     # Back up authorized_keys and keep entries other than ClawBox's restricted pairing keys.
-     keys=/root/.ssh/authorized_keys
-     if [ -e "$keys" ] || [ -L "$keys" ]; then
-       test -f "$keys" && test ! -L "$keys" || exit 1
-       cp -p -- "$keys" "$backup/authorized_keys"
+     done < "$backup/paths"
+
+     if [ -f "$keys" ]; then
+       cp -p -- "$keys" "$backup/authorized_keys.copy"
+       mv -T -- "$backup/authorized_keys.copy" "$backup/authorized_keys"
        tmp_keys=$(mktemp /root/.ssh/authorized_keys.ota.XXXXXX)
+       trap 'rm -f -- "$tmp_keys"' EXIT
        awk '!(/command="\/bin\/false"/ && /no-pty/ && / ssh-ed25519 [A-Za-z0-9+\/=]+ clawbox-reverse-tunnel$/)' \
          "$keys" > "$tmp_keys"
-       mv -- "$tmp_keys" "$keys"
+       mv -T -- "$tmp_keys" "$keys"
      else
        touch "$backup/no-authorized-keys"
      fi
-     # Mark the point after which any new files belong to the OTA installation.
+
      touch "$backup/bootstrap-started"
-     # Install the verified release, OTA services, feed configuration, and public key.
      /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel stable --feed "$feed" \
        --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
        --key "$public_key" --gateway-config "$stage/model-gateway.json"
-     # Confirm that the applications and on-demand updater are running.
-     systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
-     # Inspect startup logs before pairing PCs again.
-     journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 100
+     test "$(readlink /opt/clawbox-ota/current)" = "releases/$release_version"
+     for unit in "${app_units[@]}" "${ota_units[@]}"; do
+       systemctl is-active "$unit"
+     done
+     systemctl is-enabled clawbox-ota-recover.service
+     journalctl -u clawbox-network.service -u quantum-model-gateway.service \
+       -u clawbox-ota.service -u clawbox-ota-recover.service -b --no-pager -n 100
    )
    ```
 
@@ -370,57 +435,64 @@ Use the box's local console and a source checkout that matches the OTA release. 
 
 ### Restore the previous installation after a failed deployment
 
-Run on the box's local console in administrator Bash. Set `backup` to the exact path printed during migration. The commands save the OTA files for diagnosis, restore legacy files and SSH authorizations, and restart the old services. Run the block once. If it fails partway, keep the backup and use the disk image to recover, or inspect the saved files before retrying.
+Run on the box's local console in administrator Bash. Set `backup` to the exact path printed during redeployment. If bootstrap started, the commands move the new installation into the backup directory for diagnosis. They restore the previous files, SSH authorizations, and recorded unit states. An OTA-equipped box gets its old updater and recovery unit back. Run the block once. If it fails partway, keep the backup and recover from the disk image or inspect the saved files before retrying.
 
 ```bash
 (
-  # Stop on errors so a failed restoration does not start the old services.
-  set -eo pipefail
+  set -e
   umask 077
   backup='/root/clawbox-pre-ota.REPLACE_ME'
-  # Confirm the chosen backup contains the migration's saved paths.
-  test -f "$backup/legacy-paths"
+  test -s "$backup/paths"
+  test -s "$backup/units"
   if [ -f "$backup/bootstrap-started" ]; then
-    # Stop the new services and disable boot-time OTA recovery before moving their units.
-    for unit in clawbox-ota.service clawbox-ota-recover.service clawbox-network.service quantum-model-gateway.service; do
-      if [ -e "/etc/systemd/system/$unit" ]; then
+    for unit in clawbox-ota.service clawbox-network.service quantum-model-gateway.service clawbox-ota-recover.service; do
+      if [ -f "/etc/systemd/system/$unit" ]; then
         systemctl disable --now "$unit"
       fi
     done
-    # Move the new installation aside while keeping its files and logs available.
-    {
-      cat "$backup/legacy-paths"
-      printf '%s\n' /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
-        /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service
-    } | while IFS= read -r path; do
+    while IFS= read -r path; do
       if [ -e "$path" ] || [ -L "$path" ]; then
         mkdir -p "$backup/ota$(dirname "$path")"
-        mv -- "$path" "$backup/ota$path"
+        mv -T -- "$path" "$backup/ota$path"
       fi
-    done
+    done < "$backup/paths"
   fi
-  # Restore the old files that were moved, including after a partial cutover.
+
   while IFS= read -r path; do
     if [ -e "$backup/old$path" ] || [ -L "$backup/old$path" ]; then
+      test ! -e "$path" && test ! -L "$path" || exit 1
       mkdir -p "$(dirname "$path")"
-      mv -- "$backup/old$path" "$path"
+      mv -T -- "$backup/old$path" "$path"
     fi
-  done < "$backup/legacy-paths"
-  # Save the current authorized_keys and reinstate the original file if it existed.
+  done < "$backup/paths"
   keys=/root/.ssh/authorized_keys
   if [ -f "$backup/authorized_keys" ] || [ -f "$backup/no-authorized-keys" ]; then
     if [ -e "$keys" ] || [ -L "$keys" ]; then
-      mv -- "$keys" "$backup/ota-authorized_keys"
+      mv -T -- "$keys" "$backup/ota-authorized_keys"
     fi
     if [ -f "$backup/authorized_keys" ]; then
       cp -p -- "$backup/authorized_keys" "$keys"
     fi
   fi
-  # Reload systemd and discovery, then restart and check the legacy services.
+
   systemctl daemon-reload
   systemctl reload-or-restart avahi-daemon.service
-  systemctl enable --now clawbox-network.service quantum-model-gateway.service
-  systemctl is-active clawbox-network.service quantum-model-gateway.service
+  restart=()
+  while read -r unit enabled active; do
+    if [ "$enabled" = enabled ]; then
+      systemctl enable "$unit"
+    fi
+    if [ "$active" = active ]; then
+      restart+=("$unit")
+    fi
+  done < "$backup/units"
+  if [ "${#restart[@]}" -gt 0 ]; then
+    systemctl start "${restart[@]}"
+  fi
+  while read -r unit enabled active; do
+    test "$(systemctl show -p UnitFileState --value "$unit")" = "$enabled"
+    test "$(systemctl show -p ActiveState --value "$unit")" = "$active"
+  done < "$backup/units"
 )
 ```
 

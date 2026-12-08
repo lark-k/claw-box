@@ -27,7 +27,7 @@ Windows 上的 Quantum Harness 安装包和 RK3568 盒子上的配套应用包�
   - [试点验收和故障检查](#试点验收和故障检查)
 - [附录 A：通过 CNB 网页发布](#附录-a通过-cnb-网页发布)
 
-阶段 2 按设备现状选择路径。新电脑和盒子走 2A，已有安装需要切换到 OTA 时走 2B。
+阶段 2 按设备现状选择路径。新电脑和盒子走 2A，已有安装需要重新部署时走 2B，已配置 OTA 的盒子日常更新应用时走阶段 3。
 
 每次打开新的 PowerShell 7.4+ 会话时，先执行下面两行。后续命令失败时，PowerShell 会停止当前代码块。
 
@@ -270,7 +270,9 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 ### 部署新版
 
-在盒子本地控制台操作，使用与 OTA 发布版本匹配的源码检出目录。以下命令适用于两个旧应用服务均已启用且正在运行的盒子。迁移会保留操作系统、SSH 主机密钥和 NetworkManager 的 Wi-Fi 配置。开始前先保存可恢复的磁盘镜像。如果操作系统缺少所需的驱动或依赖，请使用干净镜像。此流程尚未在实体盒子上验证。
+在盒子本地控制台操作，使用与 OTA 发布版本匹配的源码检出目录。此流程用于两个应用服务均已启用且正在运行的盒子，也适用于已按 `bootstrap-ota.py` 的目录结构安装旧版 OTA 更新器的盒子。开始前退出所有已配对电脑上的 Quantum Harness，完成重新部署后再打开。需要替换 OTA 更新器本身时使用本流程。已配置 OTA 的盒子日常更新应用时，使用阶段 3。
+
+重新部署会保留操作系统、SSH 主机密钥和 NetworkManager 的 Wi-Fi 配置，并重新创建 OTA 和配对状态。开始前先保存可恢复的磁盘镜像。如果操作系统缺少所需的驱动或依赖，请使用干净镜像。合并后的流程尚未在实体盒子上验证。
 
 1. **准备并验证签名发布包。** 将源码检出到旧应用目录之外，在仓库根目录运行 `sudo bash`，进入管理员 Bash。填入发布人员提供的稳定版版本号，并将可信公钥放在旧应用目录之外。命令会将现有网关配置复制到私有下载目录。如果运维人员提供了新配置，请修改 `gateway_config`。如果稳定清单由腾讯云 COS 托管，把 `feed` 改为实际的稳定清单 HTTPS 地址，`artifact_base` 继续使用 CNB 的版本 Release 地址。以下两段命令在同一个终端执行，每段成功后再继续。
 
@@ -309,60 +311,123 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    )
    ```
 
-2. **备份旧安装并执行 OTA 初始配置。** 记下输出的备份路径。如果输出路径后有命令失败，使用下方的回滚命令。迁移会保留管理员 SSH 密钥，并清理旧的 ClawBox 配对条目，以便电脑重新配对。
+2. **备份现有安装并执行 OTA 初始配置。** 命令会检查安装目录和服务单元。已配置 OTA 的盒子还会检查更新器是否已结束当前操作。如果检查失败且尚未输出备份路径，请先处理报告的问题。记下输出的备份路径。如果后续命令失败，使用下方的回滚命令。迁移会保留管理员 SSH 密钥，并清理旧的 ClawBox 配对条目，以便电脑重新配对。
 
    ```bash
    (
-     # 出错时停止，并限制备份文件的访问权限。
      set -e
      umask 077
-     # 确认两个旧服务已启用且正在运行，并确认尚未配置 OTA。
-     for unit in clawbox-network.service quantum-model-gateway.service; do
+     app_units=(clawbox-network.service quantum-model-gateway.service)
+     ota_units=(clawbox-ota.service clawbox-ota-recover.service)
+     ota_paths=(/opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota
+       "/etc/systemd/system/${ota_units[0]}" "/etc/systemd/system/${ota_units[1]}")
+     for unit in "${app_units[@]}"; do
        test "$(systemctl is-enabled "$unit")" = enabled
        systemctl is-active --quiet "$unit"
      done
-     for path in /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
-       /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service; do
-       test ! -e "$path" && test ! -L "$path" || exit 1
+
+     ota_count=0
+     for path in "${ota_paths[@]}"; do
+       if [ -e "$path" ] || [ -L "$path" ]; then
+         ota_count=$((ota_count + 1))
+       fi
      done
-     # 创建私有备份目录，并记录旧安装使用的路径。
+     units=("${app_units[@]}")
+     check_ota_idle() {
+       /usr/bin/python3 -B -c '
+   import json
+   from pathlib import Path
+
+   status = Path("/var/lib/clawbox-ota/status.json")
+   phase = json.loads(status.read_text(encoding="utf-8"))["phase"] if status.exists() else "idle"
+   if phase not in {"idle", "succeeded", "failed", "rolled_back", "interrupted"}:
+       raise SystemExit("OTA status requires attention: " + repr(phase))
+   '
+     }
+     if [ "$ota_count" -eq 0 ]; then
+       for unit in "${ota_units[@]}"; do
+         test "$(systemctl show -p LoadState --value "$unit")" = not-found ||
+           { printf 'Unexpected OTA unit: %s\n' "$unit" >&2; exit 1; }
+       done
+     else
+       if [ "$ota_count" -ne "${#ota_paths[@]}" ] ||
+         [ ! -f /opt/clawbox-ota/control/service.py ] ||
+         [ ! -d /opt/clawbox-ota/current/network ] ||
+         [ ! -d /opt/clawbox-ota/current/gateway ] ||
+         [ "$(readlink /opt/clawbox-network)" != /opt/clawbox-ota/current/network ] ||
+         [ "$(readlink /opt/quantum-harness)" != /opt/clawbox-ota/current/gateway ] ||
+         [ ! -f /etc/clawbox-ota/feed.json ] || [ ! -f /etc/clawbox-ota/release-key.pem ]; then
+         printf '%s\n' 'Partial or unrecognized OTA installation.' >&2
+         exit 1
+       fi
+       systemctl is-active --quiet "${ota_units[1]}"
+       test "$(systemctl is-enabled "${ota_units[1]}")" = enabled
+       units+=("${ota_units[@]}")
+       check_ota_idle
+     fi
+
+     keys=/root/.ssh/authorized_keys
+     test ! -L "$keys"
+     if [ -e "$keys" ]; then
+       test -f "$keys"
+     fi
      backup=$(mktemp -d /root/clawbox-pre-ota.XXXXXX)
      printf '%s\n' /opt/clawbox-network /opt/quantum-harness \
        /var/lib/clawbox-network /var/lib/quantum-harness \
        /etc/systemd/system/clawbox-network.service \
        /etc/systemd/system/quantum-model-gateway.service \
-       /etc/avahi/services/clawbox.service > "$backup/legacy-paths"
+       /etc/avahi/services/clawbox.service "${ota_paths[@]}" > "$backup/paths"
+     for unit in "${units[@]}"; do
+       test "$(systemctl show -p FragmentPath --value "$unit")" = "/etc/systemd/system/$unit"
+       enabled=$(systemctl show -p UnitFileState --value "$unit")
+       active=$(systemctl show -p ActiveState --value "$unit")
+       case "$enabled/$active" in
+         enabled/active|enabled/inactive|disabled/active|disabled/inactive) ;;
+         *) printf 'Unsupported unit state for %s: %s/%s\n' "$unit" "$enabled" "$active" >&2; exit 1 ;;
+       esac
+       printf '%s %s %s\n' "$unit" "$enabled" "$active"
+     done > "$backup/units"
      printf 'Migration backup: %s\n' "$backup"
-     # 先停止并禁用旧服务，再移动其文件。
-     systemctl disable --now clawbox-network.service quantum-model-gateway.service
+
+     if [ "$ota_count" -ne 0 ]; then
+       systemctl stop "${ota_units[0]}"
+       check_ota_idle
+     fi
+     systemctl stop "${app_units[@]}"
+     if [ "$ota_count" -ne 0 ]; then
+       systemctl stop "${ota_units[1]}"
+     fi
+     systemctl disable "${units[@]}"
      while IFS= read -r path; do
        if [ -e "$path" ] || [ -L "$path" ]; then
          mkdir -p "$backup/old$(dirname "$path")"
-         mv -- "$path" "$backup/old$path"
+         mv -T -- "$path" "$backup/old$path"
        fi
-     done < "$backup/legacy-paths"
-     # 备份 authorized_keys，仅移除 ClawBox 的受限配对密钥，保留其余条目。
-     keys=/root/.ssh/authorized_keys
-     if [ -e "$keys" ] || [ -L "$keys" ]; then
-       test -f "$keys" && test ! -L "$keys" || exit 1
-       cp -p -- "$keys" "$backup/authorized_keys"
+     done < "$backup/paths"
+
+     if [ -f "$keys" ]; then
+       cp -p -- "$keys" "$backup/authorized_keys.copy"
+       mv -T -- "$backup/authorized_keys.copy" "$backup/authorized_keys"
        tmp_keys=$(mktemp /root/.ssh/authorized_keys.ota.XXXXXX)
+       trap 'rm -f -- "$tmp_keys"' EXIT
        awk '!(/command="\/bin\/false"/ && /no-pty/ && / ssh-ed25519 [A-Za-z0-9+\/=]+ clawbox-reverse-tunnel$/)' \
          "$keys" > "$tmp_keys"
-       mv -- "$tmp_keys" "$keys"
+       mv -T -- "$tmp_keys" "$keys"
      else
        touch "$backup/no-authorized-keys"
      fi
-     # 记录开始初始配置的时点，供回滚区分新旧文件。
+
      touch "$backup/bootstrap-started"
-     # 安装已验证的发布包和 OTA 服务，并配置更新源及验签公钥。
      /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel stable --feed "$feed" \
        --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
        --key "$public_key" --gateway-config "$stage/model-gateway.json"
-     # 检查应用服务和按需更新服务是否运行。
-     systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
-     # 重新配对电脑前查看启动日志。
-     journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 100
+     test "$(readlink /opt/clawbox-ota/current)" = "releases/$release_version"
+     for unit in "${app_units[@]}" "${ota_units[@]}"; do
+       systemctl is-active "$unit"
+     done
+     systemctl is-enabled clawbox-ota-recover.service
+     journalctl -u clawbox-network.service -u quantum-model-gateway.service \
+       -u clawbox-ota.service -u clawbox-ota-recover.service -b --no-pager -n 100
    )
    ```
 
@@ -370,57 +435,64 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 ### 新版部署失败后恢复旧安装
 
-在盒子本地控制台的管理员 Bash 中运行。将 `backup` 设为迁移时输出的完整路径。命令会保留 OTA 文件供排查，恢复旧文件和 SSH 授权，然后启动旧服务。此命令块执行一次。如果中途出错，保留备份并使用磁盘镜像恢复，或检查当前文件状态后再重试。
+在盒子本地控制台的管理员 Bash 中运行。将 `backup` 设为重新部署时输出的完整路径。如果已开始初始配置，命令会把新安装的文件移入备份目录供排查，然后恢复旧文件、SSH 授权和记录的服务状态。原先已配置 OTA 的盒子也会恢复旧更新器和恢复服务。此命令块执行一次。如果中途出错，保留备份并使用磁盘镜像恢复，或检查当前文件状态后再重试。
 
 ```bash
 (
-  # 出错时立即停止，避免恢复不完整时启动旧服务。
-  set -eo pipefail
+  set -e
   umask 077
   backup='/root/clawbox-pre-ota.REPLACE_ME'
-  # 确认备份目录中保存了迁移路径清单。
-  test -f "$backup/legacy-paths"
+  test -s "$backup/paths"
+  test -s "$backup/units"
   if [ -f "$backup/bootstrap-started" ]; then
-    # 移动服务单元前先停止新服务并禁用开机 OTA 恢复。
-    for unit in clawbox-ota.service clawbox-ota-recover.service clawbox-network.service quantum-model-gateway.service; do
-      if [ -e "/etc/systemd/system/$unit" ]; then
+    for unit in clawbox-ota.service clawbox-network.service quantum-model-gateway.service clawbox-ota-recover.service; do
+      if [ -f "/etc/systemd/system/$unit" ]; then
         systemctl disable --now "$unit"
       fi
     done
-    # 移走新安装的文件，保留相关资料供故障排查。
-    {
-      cat "$backup/legacy-paths"
-      printf '%s\n' /opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota \
-        /etc/systemd/system/clawbox-ota.service /etc/systemd/system/clawbox-ota-recover.service
-    } | while IFS= read -r path; do
+    while IFS= read -r path; do
       if [ -e "$path" ] || [ -L "$path" ]; then
         mkdir -p "$backup/ota$(dirname "$path")"
-        mv -- "$path" "$backup/ota$path"
+        mv -T -- "$path" "$backup/ota$path"
       fi
-    done
+    done < "$backup/paths"
   fi
-  # 还原已移动的旧文件，也适用于切换中途停止的情况。
+
   while IFS= read -r path; do
     if [ -e "$backup/old$path" ] || [ -L "$backup/old$path" ]; then
+      test ! -e "$path" && test ! -L "$path" || exit 1
       mkdir -p "$(dirname "$path")"
-      mv -- "$backup/old$path" "$path"
+      mv -T -- "$backup/old$path" "$path"
     fi
-  done < "$backup/legacy-paths"
-  # 保存当前 authorized_keys，并恢复迁移前的文件（如果存在）。
+  done < "$backup/paths"
   keys=/root/.ssh/authorized_keys
   if [ -f "$backup/authorized_keys" ] || [ -f "$backup/no-authorized-keys" ]; then
     if [ -e "$keys" ] || [ -L "$keys" ]; then
-      mv -- "$keys" "$backup/ota-authorized_keys"
+      mv -T -- "$keys" "$backup/ota-authorized_keys"
     fi
     if [ -f "$backup/authorized_keys" ]; then
       cp -p -- "$backup/authorized_keys" "$keys"
     fi
   fi
-  # 重新载入 systemd 和发现服务，再启动并检查旧应用服务。
+
   systemctl daemon-reload
   systemctl reload-or-restart avahi-daemon.service
-  systemctl enable --now clawbox-network.service quantum-model-gateway.service
-  systemctl is-active clawbox-network.service quantum-model-gateway.service
+  restart=()
+  while read -r unit enabled active; do
+    if [ "$enabled" = enabled ]; then
+      systemctl enable "$unit"
+    fi
+    if [ "$active" = active ]; then
+      restart+=("$unit")
+    fi
+  done < "$backup/units"
+  if [ "${#restart[@]}" -gt 0 ]; then
+    systemctl start "${restart[@]}"
+  fi
+  while read -r unit enabled active; do
+    test "$(systemctl show -p UnitFileState --value "$unit")" = "$enabled"
+    test "$(systemctl show -p ActiveState --value "$unit")" = "$active"
+  done < "$backup/units"
 )
 ```
 
