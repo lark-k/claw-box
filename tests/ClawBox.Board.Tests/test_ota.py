@@ -1,5 +1,6 @@
 import base64
 import hashlib
+from http.client import HTTPConnection
 import importlib.util
 import io
 import json
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import sys
 import tarfile
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,7 +20,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/ClawBox.Board.Ota"))
 from release import MANIFEST_CONTEXT, RELEASE_ARTIFACTS, checkpoint_path, read_manifest, verify_artifact
-from service import Authority, PROOF
+from service import Authority, Control, PROOF
 from updater import Updater, unpack
 
 publishing_spec = importlib.util.spec_from_file_location(
@@ -257,6 +259,23 @@ class ReleaseTests(unittest.TestCase):
 
 
 class BoardTests(unittest.TestCase):
+    def test_ota_challenge_advertises_that_the_connection_closes(self):
+        authority = Authority(set, Mock())
+        with Control(Mock(), authority, ("127.0.0.1", 0)) as server:
+            server.timeout = 2
+            request = Thread(target=server.handle_request)
+            request.start()
+            client = HTTPConnection(*server.server_address, timeout=2)
+            try:
+                client.request("GET", "/challenge")
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Connection"), "close")
+                self.assertRegex(json.load(response)["nonce"], r"^[0-9a-f]{64}$")
+            finally:
+                client.close()
+                request.join()
+
     def test_pairing_proof_binds_operation_and_is_single_use(self):
         key = Ed25519PrivateKey.generate()
         owners = {"paired"}
