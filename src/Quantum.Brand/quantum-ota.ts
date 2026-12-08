@@ -303,10 +303,21 @@ export class QuantumOta {
     if (target !== offer.target || offer.ahead || !(offer.updateBox || offer.updateDesktop)) throw new Error('Check for updates again')
     const parent = this.window()
     if (parent === undefined) throw new Error('Update confirmation is unavailable')
+    const chinese = app.getLocale().toLowerCase().startsWith('zh')
+    const destination = offer.updateBox ? (offer.updateDesktop ? '盒子和 Windows' : '盒子') : 'Windows'
+    const detail = [
+      offer.updateDesktop && (chinese
+        ? '更新准备好后，应用会关闭，由 Windows 安装器显示进度。安装完成后可从完成页面重新打开应用。'
+        : 'Quantum Harness will close when the update is ready. The Windows installer will show progress and let you reopen the app when it finishes.'),
+      offer.updateBox && (chinese
+        ? '其他已配对的电脑可能暂时无法访问盒子，直到它们也完成更新。'
+        : 'Other paired PCs may temporarily lose access until they update.'),
+    ].filter(Boolean).join('\n\n')
     const confirmation = await dialog.showMessageBox(parent, {
-      type: 'warning', buttons: ['Install update', 'Cancel'], defaultId: 1, cancelId: 1,
-      message: `Install release ${target} on ${offer.updateBox ? (offer.updateDesktop ? 'the box and Windows' : 'the box') : 'Windows'}?`,
-      ...offer.updateBox ? { detail: 'Other paired PCs may temporarily lose access until they update.' } : {},
+      type: 'warning', buttons: chinese ? ['安装更新', '取消'] : ['Install update', 'Cancel'], defaultId: 1, cancelId: 1,
+      message: chinese ? `将${destination}更新到 ${target}？`
+        : `Install release ${target} on ${offer.updateBox ? (offer.updateDesktop ? 'the box and Windows' : 'the box') : 'Windows'}?`,
+      detail,
     })
     if (confirmation.response !== 0) return
     const installerPath = offer.updateDesktop ? await this.downloadWindows(manifest) : undefined
@@ -329,8 +340,8 @@ export class QuantumOta {
         }
         await verifyInstallerFile(installerPath, manifest.artifacts.installer)
         await verifyBox()
-        this.status = { phase: 'installing_windows', progress: 100 }
-        this.updater.quitAndInstall(true, true)
+        this.status = { phase: 'installing_windows', progress: 0 }
+        this.updater.quitAndInstall(false)
       } catch (error) {
         this.restoreWorkspaceAfterFailedHandoff(error instanceof Error ? error.message : 'Windows installation failed.')
         throw error
