@@ -4,7 +4,7 @@
 
 One release ID identifies the Windows Quantum Harness installer and the matching application bundle for the RK3568 box. This guide covers publishing a release, installing it for the first time, and bringing an older installation onto OTA.
 
-An **update feed**, also called an **update channel** or **channel**, is the update index a device reads from a fixed HTTPS URL. In the box provisioning command, `--channel` sets the update feed ID (`pilot` or `stable`), and `--feed` sets the HTTPS URL of the signed manifest.
+An **update feed** is the update index a device reads from a fixed HTTPS URL. In the box provisioning command, `--channel` sets the update feed ID (`pilot` or `stable`), and `--feed` sets the HTTPS URL of the signed manifest.
 
 The repository contains the publishing and update tools. A signed pilot on the intended HTTPS feeds and physical RK3568 hardware is still required before stable promotion.
 
@@ -26,6 +26,7 @@ The repository contains the publishing and update tools. A signed pilot on the i
 - [Phase 3: In-app OTA updates and troubleshooting](#phase-3-in-app-ota-updates-and-troubleshooting)
   - [Qualify the pilot and inspect failures](#qualify-the-pilot-and-inspect-failures)
 - [Appendix A: Publish from the CNB web UI](#appendix-a-publish-from-the-cnb-web-ui)
+- [Appendix B: Switch the update feed on an installed box](#appendix-b-switch-the-update-feed-on-an-installed-box)
 
 Choose the phase 2 procedure that matches your devices. Follow 2A for a fresh setup, 2B to redeploy an existing installation, or Phase 3 for routine application updates on a box with OTA.
 
@@ -75,7 +76,7 @@ Default update feed URLs
 
 > **Important: Use separate URLs for pilot and stable, and match each update feed ID to its URL.** Format 3 signs one manifest per version. Pilot and stable use the same manifest when they offer the same version. Devices fetch the manifest from the configured URL, so a stable URL pointing to the pilot manifest can expose a pilot release before it passes qualification.
 >
-> When building the Windows installer, use the stable manifest URL if you override `QUANTUM_OTA_STABLE_FEED`. When provisioning a box, pair `--channel stable` with `--feed <stable-manifest-URL>` and pair `pilot` with its corresponding URL. The box fetches from `--feed`, while Windows uses the ID reported by the box to select its embedded URL. The defaults above already use separate URLs.
+> When building the Windows installer, use the stable manifest URL if you override `QUANTUM_OTA_STABLE_FEED`. The box commands derive the default CNB URL from `channel`. When overriding `feed`, use the manifest URL for the selected update feed. The box fetches from `--feed`, while Windows uses the ID reported by the box to select its embedded URL. The defaults above already use separate URLs.
 
 If CNB’s update feed URLs fail qualification, the update feed manifests can use Tencent COS HTTPS. The versioned packages stay on CNB. Configure both feed URLs before packaging Windows or provisioning boxes.
 
@@ -149,11 +150,12 @@ The script prints its output directory under `artifacts/releases/ota/`. If publi
 
 Use this check to qualify a published release. The script downloads the manifest from the update feed URL, verifies its signature and expected version, then downloads and checks every public attachment it references. The [example manifest](README.md#example-manifest) shows the four SHA-256 digests and one OTA signature. Run from the repository root with Python and `cryptography` available. Obtain the public PEM through a separate trusted source. The command needs no CNB token and prints four `Verified` lines for the current Windows and RK3568 release.
 
-On Windows, use PowerShell. For stable, use the stable URL and expected release version.
+On Windows, use PowerShell. For stable, set `$channel` to `stable` and use its expected release version.
 
 ```powershell
 # Select the public feed to ask for the signed manifest.
-$feed = 'https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json'
+$channel = 'pilot'
+$feed = "https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
 # Record the independently obtained public key and expected release version.
 $verify = @{
     key = 'C:/<trusted-path>/clawbox-release-key.pem'
@@ -165,13 +167,12 @@ $verifyArgs = @('--key', $verify.key, '--version', $verify.version)
 python -B scripts/release/verify-ota-release.py --feed $feed @verifyArgs
 ```
 
-On the box, use a Linux shell. Use the stable update feed ID, URL, and expected version when verifying stable. Keep these shell variables for provisioning.
+On the box, use a Linux shell. When verifying stable, set `channel` to `stable` and use its expected release version. Keep these shell variables for provisioning.
 
 ```sh
-# Select the public feed to verify.
-feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json'
-# Select the box's update feed for provisioning.
+# Select the update feed and derive its signed manifest URL from the feed ID.
 channel='pilot'
+feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
 # Set the release version supplied by the operator.
 release_version='<release-version>'
 # Point to the trusted public PEM obtained separately from the release.
@@ -200,22 +201,21 @@ After the pilot passes on real hardware, run the following in your local PowerSh
 
 ### 2A.1 Install and pair the devices
 
-1. **Prepare the stable release for installation.** Use the same release on the new PC and box after it passes pilot qualification and is published to the stable update feed. Get the release version from the release operator, obtain the trusted OTA public key separately, and get the private model gateway configuration from the box operator. If the stable feed uses object storage, replace the CNB URL below with the deployed stable HTTPS manifest URL. For a pilot box, use the corresponding pilot update feed ID, URL, and release version.
+1. **Prepare the stable release for installation.** Use the same release on the new PC and box after it passes pilot qualification and is published to the stable update feed. Get the release version from the release operator, obtain the trusted OTA public key separately, and get the private model gateway configuration from the box operator. If the selected feed uses object storage, set `feed` to its deployed HTTPS manifest URL. For a pilot box, set `channel` to `pilot` and use its release version.
 
    On the box, set the parameters in a Linux shell and use the same terminal for step 2.
 
    ```sh
-   # Set the stable manifest URL for initial installation and future box updates.
-   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
-   # Use this update feed ID and the manifest URL above when provisioning the box.
+   # Select the update feed and derive its signed manifest URL from the feed ID.
    channel='stable'
+   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    # Set the expected release to check against the manifest.
    release_version='<release-version>'
    # Point to the independently obtained public key to verify the manifest signature.
    public_key='/path/to/clawbox-release-key.pem'
    ```
 
-2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux variables set in step 1. Use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts both services. The status command should print `active` twice.
+2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux variables set in step 1. Use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts the application services and updater. The commands below check the three services individually and print three `active` lines when all are running.
 
    ```sh
    # Stop on an error so a failed download or check blocks provisioning.
@@ -244,7 +244,9 @@ After the pilot passes on real hardware, run the following in your local PowerSh
      --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
      --key "$public_key" --gateway-config "$gateway_config"
    # Confirm that the applications and on-demand updater are running.
-   systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
+   for unit in clawbox-network.service quantum-model-gateway.service clawbox-ota.service; do
+     systemctl is-active "$unit"
+   done
    # Read recent service logs from this boot to check for startup errors.
    sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 80
    ```
@@ -274,11 +276,12 @@ Use the box's local console and a source checkout that matches the OTA release. 
 
 The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It creates fresh OTA and pairing state. Take a restorable disk image before starting. Use a clean image if the OS lacks the required drivers or dependencies. This combined procedure has yet to be tested on physical boxes.
 
-1. **Prepare and verify the signed release.** From a repository checkout outside the legacy application directories, enter an administrator Bash shell with `sudo bash`. Fill in the stable version provided by the release operator. Keep the trusted public key outside the old application directories. The commands copy the existing gateway configuration to a private staging directory. Change `gateway_config` if operations staff supplied a replacement. If Tencent COS hosts the stable manifest, set `feed` to its public HTTPS URL and keep `artifact_base` pointed at the versioned CNB Release. Run the next two blocks in the same shell. Continue only after each succeeds.
+1. **Prepare and verify the signed release.** From a repository checkout outside the legacy application directories, enter an administrator Bash shell with `sudo bash`. Set `channel` to `pilot` or `stable` as directed by the release operator and fill in the corresponding version. To switch update feeds before deployment, rerun this preparation block. Keep the trusted public key outside the old application directories. The commands copy the existing gateway configuration to a private staging directory. Change `gateway_config` if operations staff supplied a replacement. If Tencent COS hosts the selected update feed's manifest, set `feed` to its public HTTPS URL and keep `artifact_base` pointed at the versioned CNB Release. Run the next two blocks in the same shell. Continue only after each succeeds.
 
    ```bash
-   # Set the stable feed URL, expected version, and local inputs.
-   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
+   # Choose the update feed and derive its signed manifest URL from the feed ID.
+   channel='<pilot-or-stable>'
+   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    release_version='<release-version>'
    public_key='/path/to/clawbox-release-key.pem'
    gateway_config='/var/lib/quantum-harness/model-gateway.json'
@@ -290,6 +293,10 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
    (
      # Stop the preparation block if any check or download fails.
      set -e
+     case "$channel" in
+       pilot|stable) ;;
+       *) printf '%s\n' 'Set channel to pilot or stable.' >&2; exit 1 ;;
+     esac
      # Confirm that the private staging directory was created.
      test -d "$stage"
      # Verify hardware and Python dependencies before stopping the old services.
@@ -301,13 +308,14 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
      test -r /etc/ssh/ssh_host_ed25519_key
      # Copy the gateway configuration before moving its legacy directory.
      install -m 600 -- "$gateway_config" "$stage/model-gateway.json"
-     # Download the stable manifest and versioned bundle over HTTPS.
+     # Download the selected manifest and versioned bundle over HTTPS.
      curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/manifest.json" "$feed"
      curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/$bundle" "$artifact_base/$bundle"
      # Verify the signed manifest and compare the local bundle with it.
      /usr/bin/python3 -B scripts/release/verify-ota-release.py --manifest "$stage/manifest.json" \
        --key "$public_key" --version "$release_version" \
        --bundle "$stage/$bundle"
+     printf '%s\n' "$channel" "$feed" > "$stage/verified-feed"
    )
    ```
 
@@ -317,6 +325,8 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
    (
      set -e
      umask 077
+     cmp -s -- "$stage/verified-feed" <(printf '%s\n' "$channel" "$feed") ||
+       { printf '%s\n' 'Rerun the Stage 2B preparation block first.' >&2; exit 1; }
      app_units=(clawbox-network.service quantum-model-gateway.service)
      ota_units=(clawbox-ota.service clawbox-ota-recover.service)
      ota_paths=(/opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota
@@ -418,7 +428,7 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
      fi
 
      touch "$backup/bootstrap-started"
-     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel stable --feed "$feed" \
+     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
        --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
        --key "$public_key" --gateway-config "$stage/model-gateway.json"
      test "$(readlink /opt/clawbox-ota/current)" = "releases/$release_version"
@@ -532,3 +542,91 @@ To enable web publishing, provision a Windows runner with that tag and the same 
 1. On the `main` branch details page in the private source repository, click **Publish OTA pilot** and enter the new version.
 2. Follow the main guide to [qualify the pilot release](#4-qualify-the-pilot-release).
 3. Click **Promote OTA to stable**, enter the same version, and [verify the stable feed](#41-verify-the-update-feed-manifest-and-public-attachments).
+
+## Appendix B: Switch the update feed on an installed box
+
+Choose either method. Use the quick switch if you know the feed URL. Use the verified switch to check the destination manifest and save a copy of the current configuration.
+
+### Quick switch
+
+Close Quantum Harness on all paired PCs and wait for any OTA update to finish. Then edit `/etc/clawbox-ota/feed.json` on the box with administrator privileges. To switch to the default CNB pilot feed, save these contents. To switch back to stable, use `stable` for the feed ID and `ota-stable` in the URL.
+
+```json
+{
+  "channel": "pilot",
+  "url": "https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json",
+  "state_schema": 1
+}
+```
+
+Then restart the updater and confirm it is active. In the desktop app, select **Check updates** to confirm it can read the selected feed.
+
+```bash
+sudo systemctl restart clawbox-ota.service
+systemctl is-active clawbox-ota.service
+```
+
+### Switch with verification and backup
+
+Close Quantum Harness on all paired PCs and wait for any OTA update to finish. At the box’s local console, run `sudo bash` to open an administrator shell. Set `channel` to `pilot` or `stable` below. For a custom feed, set `feed` to the HTTPS manifest URL that the matching Windows installer uses for the selected update feed.
+
+The block verifies the destination manifest with the box’s existing OTA key, backs up the current configuration, and restarts the updater. Save the printed backup path. Open the matching desktop release and select **Check updates** to verify the selected feed.
+
+```bash
+(
+  set -e
+  channel='<pilot-or-stable>'
+  case "$channel" in
+    pilot|stable) ;;
+    *) printf '%s\n' 'Set channel to pilot or stable.' >&2; exit 1 ;;
+  esac
+  feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
+
+  /usr/bin/python3 -B - "$channel" "$feed" <<'PY'
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, "/opt/clawbox-ota/control")
+from release import MAX_MANIFEST, fetch, read_manifest
+from updater import CONFIG, Updater, write_json
+
+channel, url = sys.argv[1:]
+updater = Updater()
+with fetch(url) as response:
+    manifest = read_manifest(response.read(MAX_MANIFEST + 1), updater.key)
+
+phase = updater.status()["phase"]
+if phase not in {"idle", "succeeded", "failed", "rolled_back", "interrupted"}:
+    raise SystemExit("OTA status requires attention: " + repr(phase))
+
+config_path = CONFIG / "feed.json"
+config = json.loads(config_path.read_text(encoding="utf-8"))
+with tempfile.NamedTemporaryFile(prefix="feed.json.backup.", dir=CONFIG, delete=False) as saved:
+    backup = Path(saved.name)
+shutil.copyfile(config_path, backup)
+print(f"Feed configuration backup: {backup}", flush=True)
+config.update(channel=channel, url=url)
+write_json(config_path, config)
+print(f"Verified {channel} manifest for release {manifest['release']}")
+PY
+
+  systemctl restart clawbox-ota.service
+  systemctl is-active clawbox-ota.service
+)
+```
+
+To restore the previous feed, wait for any OTA update to finish, then replace the placeholder with the printed backup path and run this block in administrator Bash.
+
+```bash
+(
+  set -e
+  backup='/etc/clawbox-ota/feed.json.backup.REPLACE_ME'
+  test -f "$backup"
+  mv -T -- "$backup" /etc/clawbox-ota/feed.json
+  systemctl restart clawbox-ota.service
+  systemctl is-active clawbox-ota.service
+)
+```

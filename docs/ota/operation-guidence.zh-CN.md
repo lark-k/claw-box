@@ -4,7 +4,7 @@
 
 Windows 上的 Quantum Harness 安装包和 RK3568 盒子上的配套应用包共用一个发布版本号。本指南说明如何发布版本、首次安装，以及如何将旧安装切换到 OTA。
 
-**更新源**（也叫「更新渠道」，简称「渠道」）是设备通过固定 HTTPS 地址读取的更新索引。本指南使用「更新源」。在盒子初始化命令中，`--channel` 指定更新源标识（`pilot` 或 `stable`），`--feed` 指定签名清单的 HTTPS 地址。
+**更新源**（也叫「更新渠道」，简称「渠道」）是设备通过固定 HTTPS 地址读取的更新索引。在盒子初始化命令中，`--channel` 指定更新源标识（`pilot` 或 `stable`），`--feed` 指定签名清单的 HTTPS 地址。
 
 仓库已包含发布和更新工具。转为稳定版前，仍需通过预定的 HTTPS 更新源和实际 RK3568 硬件验证签名试点版本。
 
@@ -26,6 +26,7 @@ Windows 上的 Quantum Harness 安装包和 RK3568 盒子上的配套应用包�
 - [阶段 3：应用内 OTA 更新与故障排查](#阶段-3应用内-ota-更新与故障排查)
   - [试点验收和故障检查](#试点验收和故障检查)
 - [附录 A：通过 CNB 网页发布](#附录-a通过-cnb-网页发布)
+- [附录 B：切换已安装盒子的更新源](#附录-b切换已安装盒子的更新源)
 
 阶段 2 按设备现状选择路径。新电脑和盒子走 2A，已有安装需要重新部署时走 2B，已配置 OTA 的盒子日常更新应用时走阶段 3。
 
@@ -75,7 +76,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 > **重要：试点和稳定更新源必须使用不同的 URL，并与各自的标识配对。** 格式 3 为每个版本签发一份清单，试点和稳定更新源提供同一版本时共用这份清单。设备根据配置的 URL 获取清单，因此把稳定 URL 指向试点清单可能让稳定设备在验收完成前发现试点版本。
 >
-> 构建 Windows 安装包时，如果覆盖 `QUANTUM_OTA_STABLE_FEED`，请填入稳定清单 URL。初始化盒子时，`--channel stable` 应与 `--feed <稳定清单URL>` 一起使用，`pilot` 同理。盒子按 `--feed` 获取清单，Windows 根据盒子报告的标识从安装包内置的地址中选择。上面的默认配置已将两者分开。
+> 构建 Windows 安装包时，如果覆盖 `QUANTUM_OTA_STABLE_FEED`，请填入稳定清单 URL。盒子命令根据 `channel` 生成默认的 CNB 地址。覆盖 `feed` 时，请使用所选更新源的清单地址。盒子按 `--feed` 获取清单，Windows 根据盒子报告的标识从安装包内置的地址中选择。上面的默认配置已将两者分开。
 
 如果 CNB 的更新源 URL 验收未通过，可通过腾讯云 COS 的 HTTPS 地址提供更新源清单。版本化软件包仍存放在 CNB。打包 Windows 安装包或配置盒子前，先确定两个更新源 URL。
 
@@ -149,11 +150,12 @@ $releaseVersion = '<release-version>'
 
 此检查用于发布验收。脚本从更新源 URL 下载清单，核对签名和预期版本，再下载并校验清单引用的全部公开附件。[清单样例](README.zh-CN.md#清单样例)展示了四个 SHA-256 摘要和一个 OTA 签名。从仓库根目录运行，环境需有 Python 和 `cryptography`。通过独立的可信途径获取验签公钥文件，使用发布人员记录的版本号。命令无需 CNB 令牌。针对当前 Windows 和 RK3568 发布，通过后应看到四行 `Verified`。
 
-在 Windows 上使用 PowerShell。验证稳定版时，换成稳定更新源地址和预期版本号。
+在 Windows 上使用 PowerShell。验证稳定版时，将 `$channel` 设为 `stable`，并填写对应版本号。
 
 ```powershell
 # 指定公开更新源地址，供脚本下载签名清单。
-$feed = 'https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json'
+$channel = 'pilot'
+$feed = "https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
 # 填写独立获取的公钥，以及预期版本号。
 $verify = @{
     key = 'C:/<trusted-path>/clawbox-release-key.pem'
@@ -165,13 +167,12 @@ $verifyArgs = @('--key', $verify.key, '--version', $verify.version)
 python -B scripts/release/verify-ota-release.py --feed $feed @verifyArgs
 ```
 
-在盒子上使用 Linux shell。验证稳定版时同样替换地址、更新源标识和预期版本号。后续初始配置会用到这些变量。
+在盒子上使用 Linux shell。验证稳定版时，将 `channel` 设为 `stable`，并填写对应版本号。后续初始配置会用到这些变量。
 
 ```sh
-# 指定要验证的公开更新源。
-feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json'
-# 选择后续盒子初始配置使用的更新源。
+# 选择更新源，再根据更新源标识生成签名清单地址。
 channel='pilot'
+feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
 # 填写发布人员提供的版本号。
 release_version='<release-version>'
 # 指定独立于发布文件取得的可信公钥 PEM 路径。
@@ -200,22 +201,21 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 ### 2A.1 安装并连接设备
 
-1. **准备正式安装的稳定版本。** 新电脑和盒子使用已通过试点验收并发布到稳定更新源的同一版本。从发布人员处确认版本号，并通过独立的可信途径取得 OTA 验签公钥。向运维人员取得盒子使用的私有模型网关配置。若稳定更新源使用对象存储，请将下方的 CNB 地址替换为实际的稳定清单 HTTPS 地址。配置试点盒子时，使用试点更新源的标识和地址，并填写对应版本号。
+1. **准备正式安装的稳定版本。** 新电脑和盒子使用已通过试点验收并发布到稳定更新源的同一版本。从发布人员处确认版本号，并通过独立的可信途径取得 OTA 验签公钥。向运维人员取得盒子使用的私有模型网关配置。若所选更新源使用对象存储，请将 `feed` 设为实际使用的 HTTPS 清单地址。配置试点盒子时，将 `channel` 设为 `pilot`，并填写对应版本号。
 
    在盒子上用 Linux shell 设置第 2 步所需的参数，并在同一个终端继续执行。
 
    ```sh
-   # 指定稳定更新源的签名清单地址，供首次安装和后续盒子 OTA 使用。
-   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
-   # 盒子初始配置时使用这个更新源标识和上面的清单 URL。
+   # 选择更新源，再根据更新源标识生成签名清单地址。
    channel='stable'
+   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    # 填写预期版本，以便核对清单。
    release_version='<release-version>'
    # 指定独立获取的可信公钥，用于验证清单签名。
    public_key='/path/to/clawbox-release-key.pem'
    ```
 
-2. **对盒子执行一次初始配置。** 使用受支持的干净 RK3568 镜像并校准时间。镜像需包含 RK3568 驱动、支持 D-Bus、GLib 和 cryptography 的 Python、支持回环端口转发的 OpenSSH，以及 NetworkManager、BlueZ 和 Avahi。从盒子的源码检出目录运行，沿用第 1 步设置的 Linux 变量，并使用运维人员准备的私有网关配置。初始配置脚本按签名清单验证下载的应用包并启动两个服务。状态命令应输出两行 `active`。
+2. **对盒子执行一次初始配置。** 使用受支持的干净 RK3568 镜像并校准时间。镜像需包含 RK3568 驱动、支持 D-Bus、GLib 和 cryptography 的 Python、支持回环端口转发的 OpenSSH，以及 NetworkManager、BlueZ 和 Avahi。从盒子的源码检出目录运行，沿用第 1 步设置的 Linux 变量，并使用运维人员准备的私有网关配置。初始配置脚本按签名清单验证下载的应用包并启动应用服务和更新器。下方命令会逐一检查三个服务，全部正常时应输出三行 `active`。
 
    ```sh
    # 任一命令出错即停止，避免下载或校验失败后继续配置。
@@ -244,7 +244,9 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
      --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
      --key "$public_key" --gateway-config "$gateway_config"
    # 检查应用服务和按需更新服务是否运行。
-   systemctl is-active clawbox-network.service quantum-model-gateway.service clawbox-ota.service
+   for unit in clawbox-network.service quantum-model-gateway.service clawbox-ota.service; do
+     systemctl is-active "$unit"
+   done
    # 查看本次启动的近期服务日志，检查是否有启动错误。
    sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 80
    ```
@@ -274,11 +276,12 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 重新部署会保留操作系统、SSH 主机密钥和 NetworkManager 的 Wi-Fi 配置，并重新创建 OTA 和配对状态。开始前先保存可恢复的磁盘镜像。如果操作系统缺少所需的驱动或依赖，请使用干净镜像。合并后的流程尚未在实体盒子上验证。
 
-1. **准备并验证签名发布包。** 将源码检出到旧应用目录之外，在仓库根目录运行 `sudo bash`，进入管理员 Bash。填入发布人员提供的稳定版版本号，并将可信公钥放在旧应用目录之外。命令会将现有网关配置复制到私有下载目录。如果运维人员提供了新配置，请修改 `gateway_config`。如果稳定清单由腾讯云 COS 托管，把 `feed` 改为实际的稳定清单 HTTPS 地址，`artifact_base` 继续使用 CNB 的版本 Release 地址。以下两段命令在同一个终端执行，每段成功后再继续。
+1. **准备并验证签名发布包。** 将源码检出到旧应用目录之外，在仓库根目录运行 `sudo bash`，进入管理员 Bash。按发布人员的要求将 `channel` 设为 `pilot` 或 `stable`，并填写对应版本号。若在部署前更改更新源，请重新运行准备命令。将可信公钥放在旧应用目录之外。命令会将现有网关配置复制到私有下载目录。如果运维人员提供了新配置，请修改 `gateway_config`。如果所选更新源的清单由腾讯云 COS 托管，把 `feed` 改为实际使用的 HTTPS 清单地址，`artifact_base` 继续使用 CNB 的版本 Release 地址。以下两段命令在同一个终端执行，每段成功后再继续。
 
    ```bash
-   # 设置稳定更新源、预期版本，以及本地公钥和网关配置路径。
-   feed='https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-stable/manifest.json'
+   # 选择更新源并根据更新源标识生成签名清单地址。
+   channel='<pilot-or-stable>'
+   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    release_version='<release-version>'
    public_key='/path/to/clawbox-release-key.pem'
    gateway_config='/var/lib/quantum-harness/model-gateway.json'
@@ -290,6 +293,10 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    (
      # 任一检查或下载失败时立即停止准备。
      set -e
+     case "$channel" in
+       pilot|stable) ;;
+       *) printf '%s\n' 'Set channel to pilot or stable.' >&2; exit 1 ;;
+     esac
      # 确认私有下载目录已经创建。
      test -d "$stage"
      # 在停止旧服务前检查硬件和 Python 依赖。
@@ -301,13 +308,14 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
      test -r /etc/ssh/ssh_host_ed25519_key
      # 移动旧目录前，先复制网关配置供初始配置使用。
      install -m 600 -- "$gateway_config" "$stage/model-gateway.json"
-     # 通过 HTTPS 下载稳定清单和该版本的盒子包。
+     # 通过 HTTPS 下载所选更新源的清单和该版本的盒子包。
      curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/manifest.json" "$feed"
      curl -fsSL --proto '=https' --proto-redir '=https' -o "$stage/$bundle" "$artifact_base/$bundle"
      # 验证清单签名，并按清单校验本地盒子包。
      /usr/bin/python3 -B scripts/release/verify-ota-release.py --manifest "$stage/manifest.json" \
        --key "$public_key" --version "$release_version" \
        --bundle "$stage/$bundle"
+     printf '%s\n' "$channel" "$feed" > "$stage/verified-feed"
    )
    ```
 
@@ -317,6 +325,8 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    (
      set -e
      umask 077
+     cmp -s -- "$stage/verified-feed" <(printf '%s\n' "$channel" "$feed") ||
+       { printf '%s\n' '请先重新运行阶段 2B 的准备命令。' >&2; exit 1; }
      app_units=(clawbox-network.service quantum-model-gateway.service)
      ota_units=(clawbox-ota.service clawbox-ota-recover.service)
      ota_paths=(/opt/clawbox-ota /etc/clawbox-ota /var/lib/clawbox-ota
@@ -418,7 +428,7 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
      fi
 
      touch "$backup/bootstrap-started"
-     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel stable --feed "$feed" \
+     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
        --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
        --key "$public_key" --gateway-config "$stage/model-gateway.json"
      test "$(readlink /opt/clawbox-ota/current)" = "releases/$release_version"
@@ -532,3 +542,91 @@ CNB 提供自定义按钮功能。[`.cnb/web_trigger.yml`](../../.cnb/web_trigge
 1. 在私有源代码仓库的 `main` 分支详情页点击 **Publish OTA pilot**，输入新版本号。
 2. 按正文[验收试点版本](#4-验收试点版本)。
 3. 点击 **Promote OTA to stable**，输入同一版本号，再[验证稳定更新源](#41-验证更新源清单和公开附件)。
+
+## 附录 B：切换已安装盒子的更新源
+
+任选一种方法。已确认更新源地址时，可用简版快速切换。需要先验签并保留原配置时，请用完整版。
+
+### 简版：手动切换
+
+退出所有已配对电脑上的 Quantum Harness，并等待当前 OTA 更新结束。然后在盒子上以管理员权限编辑 `/etc/clawbox-ota/feed.json`。要切换到默认的 CNB 试点更新源，请保存以下内容。要切回稳定更新源，将标识改为 `stable`，并将地址中的 `ota-pilot` 改为 `ota-stable`。
+
+```json
+{
+  "channel": "pilot",
+  "url": "https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-pilot/manifest.json",
+  "state_schema": 1
+}
+```
+
+重启更新器并确认它正在运行。随后在桌面应用中选择 **检查更新**，确认可以读取所选更新源。
+
+```bash
+sudo systemctl restart clawbox-ota.service
+systemctl is-active clawbox-ota.service
+```
+
+### 完整版：验签并备份后切换
+
+退出所有已配对电脑上的 Quantum Harness，等待当前 OTA 更新结束。在盒子本地控制台执行 `sudo bash`，进入管理员 Bash。将下方的 `channel` 设为 `pilot` 或 `stable`。如果使用自定义更新源，请将 `feed` 设为对应 Windows 安装包为所选更新源使用的 HTTPS 清单地址。
+
+命令会使用盒子现有的 OTA 公钥验证目标清单，备份当前配置，然后重启更新器。记下输出的备份路径。打开与盒子版本匹配的桌面应用，选择 **检查更新**，确认可以读取所选更新源。
+
+```bash
+(
+  set -e
+  channel='<pilot-or-stable>'
+  case "$channel" in
+    pilot|stable) ;;
+    *) printf '%s\n' 'Set channel to pilot or stable.' >&2; exit 1 ;;
+  esac
+  feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
+
+  /usr/bin/python3 -B - "$channel" "$feed" <<'PY'
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, "/opt/clawbox-ota/control")
+from release import MAX_MANIFEST, fetch, read_manifest
+from updater import CONFIG, Updater, write_json
+
+channel, url = sys.argv[1:]
+updater = Updater()
+with fetch(url) as response:
+    manifest = read_manifest(response.read(MAX_MANIFEST + 1), updater.key)
+
+phase = updater.status()["phase"]
+if phase not in {"idle", "succeeded", "failed", "rolled_back", "interrupted"}:
+    raise SystemExit("OTA status requires attention: " + repr(phase))
+
+config_path = CONFIG / "feed.json"
+config = json.loads(config_path.read_text(encoding="utf-8"))
+with tempfile.NamedTemporaryFile(prefix="feed.json.backup.", dir=CONFIG, delete=False) as saved:
+    backup = Path(saved.name)
+shutil.copyfile(config_path, backup)
+print(f"Feed configuration backup: {backup}", flush=True)
+config.update(channel=channel, url=url)
+write_json(config_path, config)
+print(f"Verified {channel} manifest for release {manifest['release']}")
+PY
+
+  systemctl restart clawbox-ota.service
+  systemctl is-active clawbox-ota.service
+)
+```
+
+要恢复原更新源，请等待当前 OTA 更新结束，将下方占位符替换为输出的备份路径，再在管理员 Bash 中运行。
+
+```bash
+(
+  set -e
+  backup='/etc/clawbox-ota/feed.json.backup.REPLACE_ME'
+  test -f "$backup"
+  mv -T -- "$backup" /etc/clawbox-ota/feed.json
+  systemctl restart clawbox-ota.service
+  systemctl is-active clawbox-ota.service
+)
+```
