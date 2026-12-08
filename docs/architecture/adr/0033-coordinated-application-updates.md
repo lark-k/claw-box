@@ -2,6 +2,8 @@
 
 Status: Accepted. Date: 2026-12-06.
 
+The format 2 manifest and publication rules below are superseded by [ADR 0036](0036-immutable-ota-manifests.md).
+
 ## Decision
 
 Use a single increasing three-part release ID for the Windows application and the complete RK3568 application bundle. The box and desktop each trust a provisioned Ed25519 public key. The channel feed is one HTTPS JSON envelope containing base64-encoded manifest bytes and their detached signature. Signing the exact bytes avoids a dependency on matching JSON serialization between runtimes. The signed data includes a channel, publication sequence, expiry, hardware and state requirements, and a flat list of versioned HTTPS artifacts. In format 2 each artifact has a unique target and role pair, plus a URL, size, and SHA-256 digest. Desktop and box readers select their own targets and require their respective roles. The publisher requires the four current Windows x64 and RK3568 artifacts. The manifest signature covers every artifact. The publisher and devices require format 2.

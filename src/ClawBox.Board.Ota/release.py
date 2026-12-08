@@ -1,7 +1,7 @@
 """Signed release metadata shared by the board updater and release tooling."""
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -30,7 +30,7 @@ ARTIFACT_TOKEN = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 def checkpoint_path(state, channel):
     if channel not in ("pilot", "stable"):
         raise ValueError("Unsupported release channel")
-    return state / f"feed-checkpoint-{channel}.json"
+    return state / f"feed-checkpoint-v3-{channel}.json"
 
 
 def version(value):
@@ -95,7 +95,7 @@ def select_artifact(manifest, target, role):
     raise ValueError(f"Missing release artifact for {target}/{role}")
 
 
-def read_manifest(data, key: Ed25519PublicKey, channel, now=None, *, required=(BOARD_ARTIFACT,)):
+def read_manifest(data, key: Ed25519PublicKey, *, required=(BOARD_ARTIFACT,), legacy_channel=None):
     if len(data) > MAX_MANIFEST:
         raise ValueError("Manifest exceeds limit")
     envelope = parse_json(data)
@@ -104,21 +104,23 @@ def read_manifest(data, key: Ed25519PublicKey, channel, now=None, *, required=(B
     payload = decode(envelope["payload"])
     key.verify(decode(envelope["signature"], 64), MANIFEST_CONTEXT + payload)
     manifest = parse_json(payload)
-    if not isinstance(manifest, dict) or manifest.keys() != {
-        "format", "channel", "sequence", "expires", "release", "hardware", "state_schema", "artifacts"
-    }:
+    if not isinstance(manifest, dict) or type(manifest.get("format")) is not int:
+        raise ValueError("Unsupported manifest format")
+    fields = {"format", "release", "hardware", "state_schema", "artifacts"}
+    if manifest["format"] == 2 and legacy_channel in ("pilot", "stable"):
+        # Only the publisher reads this format to establish the previous release during cutover.
+        if manifest.keys() != fields | {"channel", "sequence", "expires"} or manifest["channel"] != legacy_channel:
+            raise ValueError("Invalid legacy manifest fields or channel")
+        if type(manifest["sequence"]) is not int or not 0 < manifest["sequence"] <= 2**53 - 1:
+            raise ValueError("Invalid legacy publication sequence")
+        expiry = manifest["expires"]
+        if not isinstance(expiry, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", expiry):
+            raise ValueError("Expected a legacy UTC expiry")
+        datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+    elif manifest["format"] != 3:
+        raise ValueError("Unsupported manifest format")
+    elif manifest.keys() != fields:
         raise ValueError("Invalid manifest fields")
-    if type(manifest["format"]) is not int or manifest["format"] != 2 or manifest["channel"] != channel:
-        raise ValueError("Unsupported manifest format or channel")
-    if type(manifest["sequence"]) is not int or not 0 < manifest["sequence"] <= 2**53 - 1:
-        raise ValueError("Invalid publication sequence")
-    if not isinstance(manifest["expires"], str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", manifest["expires"]
-    ):
-        raise ValueError("Expected a UTC expiry")
-    expires = datetime.fromisoformat(manifest["expires"].replace("Z", "+00:00"))
-    if expires <= (now or datetime.now(timezone.utc)):
-        raise ValueError("Expired release manifest")
     version(manifest["release"])
     if manifest["hardware"] != "rk3568" or type(manifest["state_schema"]) is not int or manifest["state_schema"] != 1:
         raise ValueError("Unsupported hardware or persistent-state schema")

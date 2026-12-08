@@ -37,7 +37,7 @@ def install(args):
         raise ValueError("Expected an Ed25519 public verification key")
     with args.manifest.open("rb") as source:
         envelope = source.read(MAX_MANIFEST + 1)
-    manifest = read_manifest(envelope, key, args.channel)
+    manifest = read_manifest(envelope, key)
     feed = {"channel": args.channel, "url": https_url(args.feed), "state_schema": 1}
     model = json.loads(args.gateway_config.read_text(encoding="utf-8-sig"))
     if not isinstance(model, dict) or not isinstance(model.get("model"), str) or not 0 < len(model["model"]) <= 256:
@@ -83,7 +83,7 @@ def install(args):
         write_json(CONFIG / "feed.json", feed)
         (CONFIG / "release-key.pem").write_bytes(key_data)
         write_json(checkpoint_path(STATE, args.channel), {
-            "sequence": manifest["sequence"], "digest": hashlib.sha256(envelope).hexdigest(),
+            "release": manifest["release"], "digest": hashlib.sha256(envelope).hexdigest(),
         })
         write_json(gateway_state / "model-gateway.json", model)
         (network_state / "join.key").write_text(secrets.token_hex(32) + "\n", encoding="ascii")

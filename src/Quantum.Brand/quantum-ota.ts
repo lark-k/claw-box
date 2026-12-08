@@ -15,7 +15,6 @@ const windowsRoles = ['installer', 'blockmap', 'update_metadata'] as const
 type WindowsRole = typeof windowsRoles[number]
 type Manifest = {
   release: string
-  sequence: number
   artifacts: Record<WindowsRole, Artifact>
 }
 type Configuration = { url: string; channel: 'pilot' | 'stable'; publicKey: string }
@@ -93,6 +92,31 @@ export function selectWindowsArtifacts(value: unknown, release: string): Manifes
     artifacts[role] = entry
   }
   return artifacts
+}
+
+export function readReleaseManifest(data: Buffer, publicKey: string): Manifest {
+  const envelope = record(JSON.parse(data.toString('utf8')))
+  if (Object.keys(envelope).length !== 2 || typeof envelope.payload !== 'string' || typeof envelope.signature !== 'string')
+    throw new Error('Invalid OTA envelope')
+  const payload = Buffer.from(envelope.payload, 'base64')
+  const signed = Buffer.concat([Buffer.from('clawbox-ota-manifest-v1\0'), payload])
+  if (!verify(null, signed, publicKey, Buffer.from(envelope.signature, 'base64'))) throw new Error('Release signature is invalid')
+  const body = record(JSON.parse(payload.toString('utf8')))
+  const release = releaseId(body.release)
+  if (Object.keys(body).length !== 5 || body.format !== 3 || body.hardware !== 'rk3568' || body.state_schema !== 1)
+    throw new Error('Invalid release manifest')
+  return { release, artifacts: selectWindowsArtifacts(body.artifacts, release) }
+}
+
+export function shouldRecordRelease(target: string, digest: string, desktop: string, box: string, previous?: unknown): boolean {
+  let newer = true
+  if (previous !== undefined) {
+    const checkpoint = record(previous)
+    const order = compare(target, releaseId(checkpoint.release))
+    if (order < 0 || (order === 0 && digest !== checkpoint.digest)) throw new Error('Release metadata is stale')
+    newer = order > 0
+  }
+  return newer && !planRelease(desktop, box, target).ahead
 }
 
 async function smallDownload(value: string, limit: number): Promise<Buffer> {
@@ -207,37 +231,26 @@ export class QuantumOta {
     return { pilot: config.pilot, stable: config.stable, publicKey: config.publicKey }
   }
 
-  private async manifest(config: Configuration): Promise<Manifest> {
-    const pending = this.manifestQueue.then(() => this.readManifest(config))
+  private async manifest(config: Configuration, desktop: string, box: string): Promise<Manifest> {
+    const pending = this.manifestQueue.then(() => this.readManifest(config, desktop, box))
     this.manifestQueue = pending.then(() => {}, () => {})
     return pending
   }
 
-  private async readManifest(config: Configuration): Promise<Manifest> {
+  private async readManifest(config: Configuration, desktop: string, box: string): Promise<Manifest> {
     const data = await smallDownload(config.url, 64 * 1024)
-    const envelope = record(JSON.parse(data.toString('utf8')))
-    if (typeof envelope.payload !== 'string' || typeof envelope.signature !== 'string') throw new Error('Invalid OTA envelope')
-    const payload = Buffer.from(envelope.payload, 'base64')
-    const signed = Buffer.concat([Buffer.from('clawbox-ota-manifest-v1\0'), payload])
-    if (!verify(null, signed, config.publicKey, Buffer.from(envelope.signature, 'base64'))) throw new Error('Release signature is invalid')
-    const body = record(JSON.parse(payload.toString('utf8')))
-    const target = releaseId(body.release)
-    if (body.format !== 2 || body.channel !== config.channel || body.hardware !== 'rk3568' || body.state_schema !== 1
-      || typeof body.sequence !== 'number' || !Number.isSafeInteger(body.sequence) || body.sequence <= 0
-      || typeof body.expires !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(body.expires)
-      || !(Date.parse(body.expires) > Date.now())) throw new Error('Invalid or expired release manifest')
-    const artifacts = selectWindowsArtifacts(body.artifacts, target)
-    const checkpoint = join(app.getPath('userData'), `clawbox-ota-${config.channel}.json`)
+    const manifest = readReleaseManifest(data, config.publicKey)
+    const checkpoint = join(app.getPath('userData'), `clawbox-ota-v3-${config.channel}.json`)
     const digest = createHash('sha256').update(data).digest('hex')
+    let previous: unknown
     try {
-      const previous = JSON.parse(await readFile(checkpoint, 'utf8')) as { sequence: number; digest: string }
-      if (body.sequence < previous.sequence || (body.sequence === previous.sequence && digest !== previous.digest))
-        throw new Error('Release metadata is stale')
-      if (body.sequence === previous.sequence) return { release: target, sequence: body.sequence, artifacts }
+      previous = JSON.parse(await readFile(checkpoint, 'utf8')) as unknown
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    await writeFile(checkpoint + '.new', JSON.stringify({ sequence: body.sequence, digest }))
-    await rename(checkpoint + '.new', checkpoint)
-    return { release: target, sequence: body.sequence, artifacts }
+    if (shouldRecordRelease(manifest.release, digest, desktop, box, previous)) {
+      await writeFile(checkpoint + '.new', JSON.stringify({ release: manifest.release, digest }))
+      await rename(checkpoint + '.new', checkpoint)
+    }
+    return manifest
   }
 
   private async boxRelease(): Promise<BoxRelease> {
@@ -265,8 +278,9 @@ export class QuantumOta {
     const config = await this.configuration()
     if (config === undefined) return undefined
     const box = await this.boxRelease()
-    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey })
-    return planRelease(app.getVersion(), box.release, manifest.release)
+    const desktop = app.getVersion()
+    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey }, desktop, box.release)
+    return planRelease(desktop, box.release, manifest.release)
   }
 
   async start(expected: unknown) {
@@ -283,8 +297,9 @@ export class QuantumOta {
     const config = await this.configuration()
     if (config === undefined) throw new Error('OTA is unavailable in this build')
     const box = await this.boxRelease()
-    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey })
-    const offer = planRelease(app.getVersion(), box.release, manifest.release)
+    const desktop = app.getVersion()
+    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey }, desktop, box.release)
+    const offer = planRelease(desktop, box.release, manifest.release)
     if (target !== offer.target || offer.ahead || !(offer.updateBox || offer.updateDesktop)) throw new Error('Check for updates again')
     const parent = this.window()
     if (parent === undefined) throw new Error('Update confirmation is unavailable')

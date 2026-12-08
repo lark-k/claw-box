@@ -1,8 +1,6 @@
 """Publish immutable OTA attachments and move one signed channel feed."""
 
 import argparse
-import base64
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -17,7 +15,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/ClawBox.Board.Ota"))
-from release import MANIFEST_CONTEXT, MAX_MANIFEST, RELEASE_ARTIFACTS, artifact_key, fetch, https_url, read_manifest, version
+from release import MAX_MANIFEST, RELEASE_ARTIFACTS, fetch, https_url, read_manifest, version
 
 REPOSITORY = "quantum.intelligence/claw-box-releases"
 API = f"https://api.cnb.cool/{REPOSITORY}/-/releases"
@@ -115,13 +113,6 @@ def verify_public(artifact):
     return True
 
 
-def sign_stable(pilot, sequence, expiry, key):
-    payload = json.dumps(dict(pilot, channel="stable", sequence=sequence, expires=expiry),
-                         sort_keys=True, separators=(",", ":")).encode()
-    return json.dumps({"payload": base64.b64encode(payload).decode(),
-                       "signature": base64.b64encode(key.sign(MANIFEST_CONTEXT + payload)).decode()}).encode() + b"\n"
-
-
 def publish(args):
     key = load_pem_private_key(args.key.read_bytes(), password=None)
     channel = "pilot" if args.pilot_manifest else "stable"
@@ -129,28 +120,32 @@ def publish(args):
     if channel == "pilot":
         envelope = args.pilot_manifest.read_bytes()
     else:
-        pilot = read_manifest(read_feed(args.pilot_feed) or b"", key.public_key(), "pilot", required=RELEASE_ARTIFACTS)
-        if pilot["release"] != args.release:
-            raise ValueError("The selected release is no longer on the pilot channel")
-        envelope = sign_stable(pilot, args.sequence, args.expires, key)
-    manifest = read_manifest(envelope, key.public_key(), channel, required=RELEASE_ARTIFACTS)
+        envelope = read_feed(args.pilot_feed)
+        if envelope is None:
+            raise ValueError("The pilot manifest is missing")
+    manifest = read_manifest(envelope, key.public_key(), required=RELEASE_ARTIFACTS)
     if manifest["release"] != args.release:
         raise ValueError("Version does not match the requested publication")
     existing = read_feed(feed_context[channel])
     if existing is not None and existing != envelope:
-        previous = read_manifest(existing, key.public_key(), channel, now=datetime(1970, 1, 1, tzinfo=timezone.utc),
-                                 required=RELEASE_ARTIFACTS)
+        previous = read_manifest(existing, key.public_key(), legacy_channel=channel, required=RELEASE_ARTIFACTS)
         new_version, old_version = version(args.release), version(previous["release"])
-        if manifest["sequence"] <= previous["sequence"] or new_version < old_version:
+        if new_version < old_version:
             raise ValueError("Publication would move the channel backwards")
-        if new_version == old_version and sorted(manifest["artifacts"], key=artifact_key) != sorted(previous["artifacts"], key=artifact_key):
-            raise ValueError("This release already has different artifacts")
+        if new_version == old_version:
+            raise ValueError("This channel already has a different manifest for the release")
     tag = f"v{args.release}"
+    versioned_url = f"{DOWNLOAD}/{tag}/{FEED_NAME}"
+    versioned = read_feed(versioned_url)
+    if (versioned is not None or channel == "stable") and versioned != envelope:
+        raise ValueError("The manifest differs from the versioned release manifest")
+    seen_names = {FEED_NAME}
     for artifact in manifest["artifacts"]:
         location = urlsplit(artifact["url"])
         name = location.path.rsplit("/", 1)[-1]
-        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in {".", ".."} or artifact["url"] != f"{DOWNLOAD}/{tag}/{name}":
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or name in seen_names | {".", ".."} or artifact["url"] != f"{DOWNLOAD}/{tag}/{name}":
             raise ValueError("The artifact must use a versioned URL in the designated public repository")
+        seen_names.add(name)
         if verify_public(artifact):
             continue
         if channel != "pilot":
@@ -163,10 +158,15 @@ def publish(args):
         upload(release_id(tag), local)
         if not verify_public(artifact):
             raise ValueError("Uploaded attachment is not publicly available")
+    output = args.workspace / FEED_NAME
+    if versioned is None or existing != envelope:
+        output.write_bytes(envelope)
+    if versioned is None:
+        upload(release_id(tag), output)
+        if read_feed(versioned_url) != envelope:
+            raise ValueError("Versioned manifest upload could not be verified")
     if existing == envelope:
         return
-    output = args.workspace / FEED_NAME
-    output.write_bytes(envelope)
     feed_tag = f"ota-{channel}"
     if feed_context[channel] == f"{DOWNLOAD}/{feed_tag}/{FEED_NAME}":
         upload(release_id(feed_tag), output, overwrite=True)
@@ -188,10 +188,6 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--pilot-manifest", type=Path)
     mode.add_argument("--promote", action="store_true")
-    parser.add_argument("--sequence", type=int)
-    parser.add_argument("--expires")
     args = parser.parse_args()
     version(args.release)
-    if args.promote and (args.sequence is None or args.expires is None):
-        parser.error("Promotion requires --sequence and --expires")
     publish(args)
