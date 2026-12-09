@@ -2,8 +2,6 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Pilot', 'Stable')][string]$Channel,
     [string]$Version = $env:OTA_VERSION,
-    [long]$Sequence = $env:OTA_SEQUENCE,
-    [string]$Expires = $env:OTA_EXPIRES,
     [string]$ResumePilotManifest
 )
 $ErrorActionPreference = 'Stop'
@@ -12,8 +10,6 @@ $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if ($Version -cnotmatch '^(0|[1-9][0-9]{0,7})(\.(0|[1-9][0-9]{0,7})){2}$') { throw 'Invalid release version.' }
 if ($ResumePilotManifest) {
     if ($Channel -ne 'Pilot') { throw 'Only pilot publication can resume from a local signed manifest.' }
-} elseif ($Sequence -le 0 -or $Expires -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
-    throw 'Invalid publication sequence or UTC expiry.'
 }
 if (-not $env:QUANTUM_OTA_SIGNING_KEY_PATH -or -not $env:QUANTUM_CNB_RELEASE_TOKEN) {
     throw 'Configure the OTA signing key and CNB release token on the protected runner.'
@@ -37,7 +33,7 @@ if ($ResumePilotManifest) {
     return
 }
 if ($Channel -eq 'Stable') {
-    python -B $publish @common --promote --sequence $Sequence --expires $Expires
+    python -B $publish @common --promote
     return
 }
 
@@ -63,6 +59,6 @@ $bundle = Join-Path $work "ClawBox-$Version-rk3568.tar.gz"
 $manifest = Join-Path $work 'pilot-manifest.json'
 python -B $prepare windows-metadata --release $Version --artifact-base $artifactBase --installer $installer[0].FullName --output $metadata
 python -B $prepare bundle --output $bundle
-python -B $prepare sign --channel pilot --release $Version --sequence $Sequence --expires $Expires --key $key --artifact-base $artifactBase --installer $installer[0].FullName --blockmap ($installer[0].FullName + '.blockmap') --windows-metadata $metadata --box-bundle $bundle --output $manifest
+python -B $prepare sign --release $Version --key $key --artifact-base $artifactBase --installer $installer[0].FullName --blockmap ($installer[0].FullName + '.blockmap') --windows-metadata $metadata --box-bundle $bundle --output $manifest
 Write-Host "Signed pilot artifacts are in $work"
 python -B $publish @common --pilot-manifest $manifest

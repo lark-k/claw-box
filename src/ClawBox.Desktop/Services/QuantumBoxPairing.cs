@@ -28,17 +28,27 @@ public sealed class QuantumWifiRequest(string ssid, string password, string secu
 /// <summary>Pair one computer without replacing other computers' authorizations.</summary>
 public static class QuantumBoxPairing
 {
-    public static async Task<QuantumBoxPairingResult> PairWireless(
+    public static Task<QuantumBoxPairingResult> PairWireless(
         ulong address, string identityFile, string? expectedIdentity, byte[]? joinSecret, CancellationToken cancellation, QuantumWifiRequest? wifi = null, bool selectedByUser = false)
+        => PairWireless(address, identityFile, expectedIdentity, joinSecret, cancellation, wifi, selectedByUser,
+            async (target, token) => await BluetoothNetwork.Connect(target, token));
+
+    internal static async Task<QuantumBoxPairingResult> PairWireless(
+        ulong address, string identityFile, string? expectedIdentity, byte[]? joinSecret, CancellationToken cancellation,
+        QuantumWifiRequest? wifi, bool selectedByUser, Func<ulong, CancellationToken, Task<IWirelessLink>> connect)
     {
         string? verifiedIdentity = null;
         bool wifiWriteStarted = false;
-        for (int attempt = 0; ; attempt++)
+        bool retriedConnection = false;
+        bool repairRequested = false;
+        bool repairAttempted = false;
+        while (true)
         {
-            if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(1), cancellation);
+            bool repairing = repairRequested;
+            repairRequested = false;
             var (link, info) = await RetryDiscovery(async token =>
             {
-                BluetoothNetwork candidate = await BluetoothNetwork.Connect(address, token);
+                IWirelessLink candidate = await connect(address, token);
                 try { return (candidate, await candidate.Info(token)); }
                 catch { candidate.Dispose(); throw; }
             }, cancellation);
@@ -47,12 +57,23 @@ public static class QuantumBoxPairing
                 bool recovering = verifiedIdentity is not null;
                 byte[]? secret = recovering ? null : joinSecret;
                 string? observed = info.GetProperty("identity").GetString();
-                (string selectedIdentity, bool open) = SelectIdentity(observed, verifiedIdentity ?? expectedIdentity, secret is not null, !recovering && selectedByUser);
-                using WirelessSession session = new(link, new WirelessProtocol(identityFile, selectedIdentity, false, secret, open));
+                (string selectedIdentity, bool open) = SelectIdentity(observed, verifiedIdentity ?? expectedIdentity, secret is not null,
+                    !repairing && !recovering && selectedByUser);
+                using WirelessSession session = new(link, new WirelessProtocol(identityFile, selectedIdentity, false, secret, open || repairing));
                 WirelessStatus status;
                 try
                 {
-                    await session.Authenticate(cancellation, () => verifiedIdentity = session.Identity);
+                    try { await session.Authenticate(cancellation, () => verifiedIdentity = session.Identity); }
+                    catch (WirelessException error) when (error.Code == "not_owner" && !open && secret is null &&
+                        !repairAttempted && selectedIdentity == expectedIdentity)
+                    {
+                        repairRequested = repairAttempted = true;
+                        continue;
+                    }
+                    catch (WirelessException error) when (repairing && error.Code is not ("identity_mismatch" or "invalid_signature"))
+                    {
+                        throw new WirelessException("pairing_repair_failed");
+                    }
                     status = wifiWriteStarted
                         ? await WaitForWifi(wifi!, session.Status, cancellation, Task.Delay)
                         : await EnsureWifi(wifi, session.Status, session.Scan, async (network, request, token) =>
@@ -61,9 +82,11 @@ public static class QuantumBoxPairing
                             await session.Send(new { op = "configure", ssid = network.Ssid, ssid_bytes = network.Bytes, password = request.Password, security = request.Security, hidden = false }, token);
                         }, cancellation);
                 }
-                catch (WirelessException error) when (attempt == 0 && error.Code is "bluetooth_connection" or "response_timeout" or "session_expired")
+                catch (WirelessException error) when (!retriedConnection && error.Code is "bluetooth_connection" or "response_timeout" or "session_expired")
                 {
                     // A Wi-Fi write that may have reached the box is followed only by reads on the verified device.
+                    retriedConnection = true;
+                    await Task.Delay(TimeSpan.FromSeconds(1), cancellation);
                     continue;
                 }
                 JsonElement model = await session.Send(new { op = "model_setup" }, cancellation);

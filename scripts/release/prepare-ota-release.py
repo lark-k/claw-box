@@ -63,15 +63,14 @@ def sign_manifest(args):
             "sha256": digest.hex(),
         })
     manifest = {
-        "format": 2, "release": args.release, "channel": args.channel, "expires": args.expires,
-        "sequence": args.sequence, "hardware": "rk3568", "state_schema": 1, "artifacts": artifacts,
+        "format": 3, "release": args.release, "hardware": "rk3568", "state_schema": 1, "artifacts": artifacts,
     }
     payload = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     envelope = json.dumps({
         "payload": base64.b64encode(payload).decode("ascii"),
         "signature": base64.b64encode(key.sign(MANIFEST_CONTEXT + payload)).decode("ascii"),
     }).encode()
-    read_manifest(envelope, key.public_key(), args.channel, required=RELEASE_ARTIFACTS)
+    read_manifest(envelope, key.public_key(), required=RELEASE_ARTIFACTS)
     with args.output.open("xb") as output:
         output.write(envelope + b"\n")
 
@@ -114,9 +113,6 @@ def main():
     config.add_argument("--output", type=Path, required=True)
     sign = commands.add_parser("sign")
     sign.add_argument("--release", required=True)
-    sign.add_argument("--channel", choices=("pilot", "stable"), required=True)
-    sign.add_argument("--sequence", type=int, required=True)
-    sign.add_argument("--expires", required=True, help="UTC timestamp ending with Z")
     sign.add_argument("--artifact-base", required=True, help="Versioned HTTPS attachment directory")
     for name in ("installer", "blockmap", "windows-metadata", "box-bundle", "key", "output"):
         sign.add_argument("--" + name, type=Path, required=True)

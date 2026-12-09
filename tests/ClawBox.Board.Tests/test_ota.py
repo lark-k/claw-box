@@ -1,5 +1,6 @@
 import base64
 import hashlib
+from http.client import HTTPConnection
 import importlib.util
 import io
 import json
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import sys
 import tarfile
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,7 +20,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/ClawBox.Board.Ota"))
 from release import MANIFEST_CONTEXT, RELEASE_ARTIFACTS, checkpoint_path, read_manifest, verify_artifact
-from service import Authority, PROOF
+from service import Authority, Control, PROOF
 from updater import Updater, unpack
 
 publishing_spec = importlib.util.spec_from_file_location(
@@ -51,7 +53,7 @@ class ReleaseTests(unittest.TestCase):
         self.digest = hashlib.sha256(b"package").hexdigest()
         artifact = {"url": "https://example.test/releases/v1.2.0/file", "sha256": self.digest, "size": 7}
         self.release = {
-            "format": 2, "channel": "pilot", "sequence": 1, "expires": "2099-12-31T00:00:00Z",
+            "format": 3,
             "release": "1.2.0", "hardware": "rk3568", "state_schema": 1,
             "artifacts": [dict(artifact, target=target, role=role) for target, role in RELEASE_FILES.values()],
         }
@@ -60,59 +62,57 @@ class ReleaseTests(unittest.TestCase):
         payload = json.dumps(release if release is not None else self.release).encode()
         return json.dumps({"payload": encoded(payload), "signature": encoded(self.key.sign(MANIFEST_CONTEXT + payload))}).encode()
 
-    def test_signed_manifest_is_channel_and_expiry_bound(self):
-        self.assertEqual(read_manifest(self.envelope(), self.key.public_key(), "pilot"), self.release)
-        with self.assertRaises(ValueError):
-            read_manifest(self.envelope(), self.key.public_key(), "stable")
+    def test_signed_manifest_has_no_channel_sequence_or_expiry(self):
+        self.assertEqual(read_manifest(self.envelope(), self.key.public_key()), self.release)
         with self.assertRaises(InvalidSignature):
-            read_manifest(self.envelope(), Ed25519PrivateKey.generate().public_key(), "pilot")
-        self.release["expires"] = "2000-01-01T00:00:00Z"
-        with self.assertRaises(ValueError):
-            read_manifest(self.envelope(), self.key.public_key(), "pilot")
+            read_manifest(self.envelope(), Ed25519PrivateKey.generate().public_key())
+        for field in ("channel", "sequence", "expires"):
+            with self.assertRaisesRegex(ValueError, "Invalid manifest fields"):
+                read_manifest(self.envelope(dict(self.release, **{field: "unused"})), self.key.public_key())
 
     def test_manifest_rejects_unsupported_formats(self):
-        for manifest_format in (1, 3):
+        for manifest_format in (1, 2, 4):
             with self.subTest(manifest_format=manifest_format):
                 with self.assertRaisesRegex(ValueError, "Unsupported manifest format"):
-                    read_manifest(self.envelope(dict(self.release, format=manifest_format)), self.key.public_key(), "pilot")
+                    read_manifest(self.envelope(dict(self.release, format=manifest_format)), self.key.public_key())
 
-    def test_stable_promotion_retains_artifacts_and_signs_new_metadata(self):
+    def test_stable_promotion_reuses_exact_versioned_manifest(self):
         for artifact in self.release["artifacts"]:
             artifact["url"] = f"{publishing.DOWNLOAD}/v1.2.0/{artifact['role']}"
-        stable = publishing.sign_stable(self.release, 2, self.release["expires"], self.key)
-        result = read_manifest(stable, self.key.public_key(), "stable")
-        self.assertEqual(result, dict(self.release, channel="stable", sequence=2))
-        previous = self.envelope(dict(result, sequence=1, artifacts=list(reversed(result["artifacts"]))))
+        envelope = self.envelope()
+        previous = self.envelope(dict(self.release, format=2, release="1.1.0", channel="stable",
+                                      sequence=100, expires="2000-01-01T00:00:00Z",
+                                      artifacts=[dict(a, url=a["url"].replace("/v1.2.0/", "/v1.1.0/"))
+                                                 for a in self.release["artifacts"]]))
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             key = root / "test.pem"
             key.write_bytes(self.key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
             args = SimpleNamespace(key=key, release="1.2.0", workspace=root, pilot_manifest=None,
-                                   sequence=2, expires=self.release["expires"],
                                    pilot_feed=f"{publishing.DOWNLOAD}/ota-pilot/manifest.json",
                                    stable_feed=f"{publishing.DOWNLOAD}/ota-stable/manifest.json")
-            with (patch.object(publishing, "read_feed", side_effect=[self.envelope(), previous, stable]),
+            with (patch.object(publishing, "read_feed", side_effect=[envelope, previous, envelope, envelope]),
                   patch.object(publishing, "verify_public", return_value=True),
                   patch.object(publishing, "release_id", return_value="stable"),
                   patch.object(publishing, "upload") as upload):
                 publishing.publish(args)
             upload.assert_called_once_with("stable", root / "manifest.json", overwrite=True)
-            self.assertEqual((root / "manifest.json").read_bytes(), stable)
+            self.assertEqual((root / "manifest.json").read_bytes(), envelope)
 
     def test_artifact_selection_rejects_duplicates_missing_roles_and_tampering(self):
         assets = self.release["artifacts"]
         mac = dict(assets[0], target="macos-arm64")
         self.assertEqual(read_manifest(self.envelope(dict(self.release, artifacts=[mac, *assets])),
-                                       self.key.public_key(), "pilot", required=RELEASE_ARTIFACTS)["artifacts"][0], mac)
+                                       self.key.public_key(), required=RELEASE_ARTIFACTS)["artifacts"][0], mac)
         for malformed in ([*assets, assets[0]], assets[:-1]):
             with self.assertRaises(ValueError):
-                read_manifest(self.envelope(dict(self.release, artifacts=malformed)), self.key.public_key(), "pilot")
+                read_manifest(self.envelope(dict(self.release, artifacts=malformed)), self.key.public_key())
         body = json.loads(self.envelope())
         payload = json.loads(base64.b64decode(body["payload"]))
         payload["artifacts"][0]["sha256"] = "a" * 64
         body["payload"] = encoded(json.dumps(payload).encode())
         with self.assertRaises(InvalidSignature):
-            read_manifest(json.dumps(body).encode(), self.key.public_key(), "pilot")
+            read_manifest(json.dumps(body).encode(), self.key.public_key())
 
     def test_new_pilot_manifest_signs_four_artifact_digests_with_one_signature(self):
         with tempfile.TemporaryDirectory() as work:
@@ -124,11 +124,11 @@ class ReleaseTests(unittest.TestCase):
                 path.write_bytes(name.encode())
             output = root / "manifest.json"
             prepare.sign_manifest(SimpleNamespace(
-                key=key, release="1.2.0", channel="pilot", sequence=1, expires=self.release["expires"],
+                key=key, release="1.2.0",
                 artifact_base="https://example.test/releases/v1.2.0", output=output, **paths,
             ))
-            manifest = read_manifest(output.read_bytes(), self.key.public_key(), "pilot")
-            self.assertEqual(manifest["format"], 2)
+            manifest = read_manifest(output.read_bytes(), self.key.public_key())
+            self.assertEqual(manifest["format"], 3)
             self.assertEqual(len(manifest["artifacts"]), len(paths))
             for name, artifact in zip(paths, manifest["artifacts"], strict=True):
                 self.assertEqual(set(artifact), {"target", "role", "url", "size", "sha256"})
@@ -138,19 +138,18 @@ class ReleaseTests(unittest.TestCase):
             public = root / "public.pem"
             public.write_bytes(self.key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
             command = [sys.executable, "-B", str(Path(prepare.__file__).with_name("verify-ota-release.py")),
-                       "--manifest", str(output), "--key", str(public), "--channel", "pilot", "--version", "1.2.0",
-                       "--sequence", "1", "--installer", str(paths["installer"])]
+                       "--manifest", str(output), "--key", str(public), "--version", "1.2.0",
+                       "--installer", str(paths["installer"])]
             self.assertIn("Verified windows-x64/installer", subprocess.check_output(command, text=True))
             paths["installer"].write_bytes(b"Installer")
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
             bundle_command = [*command[:-2], "--bundle", str(paths["box_bundle"])]
             self.assertIn("Verified rk3568/bundle", subprocess.check_output(bundle_command, text=True))
 
-    def test_stable_publication_sequence_is_independent_of_pilot(self):
+    def test_device_checkpoints_are_independent_per_channel(self):
         with tempfile.TemporaryDirectory() as work:
             state = Path(work)
-            checkpoint_path(state, "pilot").write_text('{"sequence":99,"digest":"pilot"}')
-            self.release["channel"] = "stable"
+            checkpoint_path(state, "pilot").write_text('{"release":"9.9.9","digest":"pilot"}')
             updater = object.__new__(Updater)
             updater.state = state
             updater.key = self.key.public_key()
@@ -160,6 +159,27 @@ class ReleaseTests(unittest.TestCase):
                   patch("updater.write_json") as write):
                 updater.selected("1.2.0")
             self.assertEqual(write.call_args.args[0], checkpoint_path(state, "stable"))
+            self.assertEqual(write.call_args.args[1]["release"], "1.2.0")
+
+    def test_box_rejects_downgrade_and_changed_manifest_for_accepted_version(self):
+        with tempfile.TemporaryDirectory() as work:
+            state = Path(work)
+            updater = object.__new__(Updater)
+            updater.state = state
+            updater.key = self.key.public_key()
+            updater.configuration = {"channel": "pilot", "url": "https://example.test/pilot", "state_schema": 1}
+            updater.installed = Mock(return_value="1.3.0")
+            with patch("updater.board_compatible"), patch("updater.fetch", return_value=io.BytesIO(self.envelope())):
+                with self.assertRaisesRegex(ValueError, "eligible upgrade"):
+                    updater.selected("1.2.0")
+            checkpoint = checkpoint_path(state, "pilot")
+            self.assertFalse(checkpoint.exists())
+            updater.installed.return_value = "1.1.0"
+            for previous in ("1.2.0", "1.10.0"):
+                checkpoint.write_text(json.dumps({"release": previous, "digest": "different"}))
+                with patch("updater.board_compatible"), patch("updater.fetch", return_value=io.BytesIO(self.envelope())):
+                    with self.assertRaisesRegex(ValueError, "Stale"):
+                        updater.selected("1.2.0")
 
     def test_digest_and_size_are_verified(self):
         output = io.BytesIO()
@@ -169,6 +189,23 @@ class ReleaseTests(unittest.TestCase):
         for data in (b"wrong!!", b"packag", b"packages"):
             with self.assertRaises(ValueError):
                 verify_artifact(io.BytesIO(data), io.BytesIO(), artifact)
+
+    def test_upload_confirmation_uses_cnb_media_types_without_a_body(self):
+        confirmation = f"{publishing.API}/42/asset-upload-confirmation/upload-id/package"
+        prepared = {"upload_url": "https://example.test/upload", "verify_url": confirmation}
+        with tempfile.TemporaryDirectory() as work:
+            package = Path(work) / "package"
+            package.write_bytes(b"package")
+            with (patch.dict(publishing.os.environ, {"QUANTUM_CNB_RELEASE_TOKEN": "test-token"}),
+                  patch.object(publishing, "api", return_value=prepared),
+                  patch.object(publishing, "send") as send):
+                publishing.upload("/42", package)
+        self.assertEqual(send.call_count, 2)
+        send.assert_called_with(confirmation, "POST", headers={
+            "Authorization": "Bearer test-token",
+            "Accept": "application/vnd.cnb.api+json",
+            "Content-Type": "application/json",
+        })
 
     def test_pilot_retry_reuses_uploaded_artifacts_and_publishes_feed_last(self):
         with tempfile.TemporaryDirectory() as work:
@@ -184,17 +221,61 @@ class ReleaseTests(unittest.TestCase):
             args = SimpleNamespace(key=key, release="1.2.0", workspace=root, pilot_manifest=manifest,
                                    pilot_feed=f"{publishing.DOWNLOAD}/ota-pilot/manifest.json",
                                    stable_feed=f"{publishing.DOWNLOAD}/ota-stable/manifest.json")
-            with (patch.object(publishing, "read_feed", side_effect=[None, envelope]),
+            with (patch.object(publishing, "read_feed", side_effect=[None, None, envelope, envelope]),
                   patch.object(publishing, "verify_public", side_effect=[True, False, True, True, True]),
                   patch.object(publishing, "release_id", side_effect=lambda tag: tag),
                   patch.object(publishing, "upload") as upload):
                 publishing.publish(args)
             self.assertEqual([call.args for call in upload.call_args_list],
-                             [("v1.2.0", root / "blockmap"), ("ota-pilot", root / "manifest.json")])
+                             [("v1.2.0", root / "blockmap"), ("v1.2.0", root / "manifest.json"),
+                              ("ota-pilot", root / "manifest.json")])
             self.assertEqual(upload.call_args.kwargs, {"overwrite": True})
+            with (patch.object(publishing, "read_feed", side_effect=[envelope, envelope]),
+                  patch.object(publishing, "verify_public", return_value=True),
+                  patch.object(publishing, "upload") as upload):
+                publishing.publish(args)
+            upload.assert_not_called()
+
+    def test_publisher_rejects_same_version_conflicts_and_older_releases(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            manifest = root / "pilot.json"
+            manifest.write_bytes(self.envelope())
+            key = root / "test.pem"
+            key.write_bytes(self.key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+            args = SimpleNamespace(key=key, release="1.2.0", workspace=root, pilot_manifest=manifest,
+                                   pilot_feed="https://example.test/pilot", stable_feed="https://example.test/stable")
+            changed = self.envelope(dict(self.release, artifacts=list(reversed(self.release["artifacts"]))))
+            higher = self.envelope(dict(self.release, release="1.10.0",
+                                        artifacts=[dict(a, url=a["url"].replace("/v1.2.0/", "/v1.10.0/"))
+                                                   for a in self.release["artifacts"]]))
+            for feeds, error in (([changed], "different manifest"), ([higher], "backwards"),
+                                 ([None, changed], "versioned release manifest")):
+                with (patch.object(publishing, "read_feed", side_effect=feeds),
+                      patch.object(publishing, "upload") as upload,
+                      self.assertRaisesRegex(ValueError, error)):
+                    publishing.publish(args)
+                upload.assert_not_called()
 
 
 class BoardTests(unittest.TestCase):
+    def test_ota_challenge_advertises_that_the_connection_closes(self):
+        authority = Authority(set, Mock())
+        with Control(Mock(), authority, ("127.0.0.1", 0)) as server:
+            server.timeout = 2
+            request = Thread(target=server.handle_request)
+            request.start()
+            client = HTTPConnection(*server.server_address, timeout=2)
+            try:
+                client.request("GET", "/challenge")
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Connection"), "close")
+                self.assertRegex(json.load(response)["nonce"], r"^[0-9a-f]{64}$")
+            finally:
+                client.close()
+                request.join()
+
     def test_pairing_proof_binds_operation_and_is_single_use(self):
         key = Ed25519PrivateKey.generate()
         owners = {"paired"}

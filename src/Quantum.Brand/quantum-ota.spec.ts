@@ -1,18 +1,52 @@
 import { expect, it, vi } from 'vitest'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { mkdir, mkdtemp, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { createServer, request, type IncomingMessage, type RequestOptions, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { ElectronHttpExecutor } from 'electron-updater/out/electronHttpExecutor.js'
-import { createWindowsUpdateRelay, planRelease, selectWindowsArtifacts, VerifiedBlockmapUpdater, verifyInstallerFile } from '../src/quantum-ota.ts'
+import { createWindowsUpdateRelay, planRelease, readReleaseManifest, selectWindowsArtifacts, shouldRecordRelease, VerifiedBlockmapUpdater, verifyInstallerFile } from '../src/quantum-ota.ts'
 import { loadDesktopPackageEnvironment } from '../scripts/desktop-package-environment.mjs'
 import { resolveWindowsPackageSettings } from '../scripts/windows-package-settings.mjs'
 import { QuantumBoxRouter } from '../../../packages/llm/llm-pi-ai/src/box-routing.ts'
 import { boxAutomaticRoute } from '../../../packages/llm/llm-pi-ai/src/box-routing-policy.ts'
 
 vi.mock('electron', () => ({ app: {}, dialog: {} }))
+
+it('verifies a format 3 manifest without channel, sequence, or expiry', () => {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+  const body = {
+    format: 3, release: '1.2.0', hardware: 'rk3568', state_schema: 1,
+    artifacts: ['installer', 'blockmap', 'update_metadata'].map(role => ({
+      target: 'windows-x64', role, url: `https://example.test/v1.2.0/${role}`, sha256: 'a'.repeat(64), size: 1,
+    })),
+  }
+  const encode = (value: unknown) => {
+    const payload = Buffer.from(JSON.stringify(value))
+    const signature = sign(null, Buffer.concat([Buffer.from('clawbox-ota-manifest-v1\0'), payload]), privateKey)
+    return Buffer.from(JSON.stringify({ payload: payload.toString('base64'), signature: signature.toString('base64') }))
+  }
+  const manifest = encode(body)
+  expect(readReleaseManifest(manifest, publicPem).release).toBe('1.2.0')
+  expect(() => readReleaseManifest(encode({ ...body, expires: '2099-01-01T00:00:00Z' }), publicPem)).toThrow('Invalid release manifest')
+  expect(() => readReleaseManifest(encode({ ...body, format: 2 }), publicPem)).toThrow('Invalid release manifest')
+  const envelope = JSON.parse(manifest.toString('utf8'))
+  envelope.payload = Buffer.from(JSON.stringify({ ...body, release: '1.3.0' })).toString('base64')
+  expect(() => readReleaseManifest(Buffer.from(JSON.stringify(envelope)), publicPem)).toThrow('Release signature is invalid')
+})
+
+it('uses installed releases and the highest accepted release as the update floor', () => {
+  expect(shouldRecordRelease('1.2.0', 'digest', '1.3.0', '1.1.0')).toBe(false)
+  expect(shouldRecordRelease('1.2.0', 'digest', '1.1.0', '1.3.0')).toBe(false)
+  expect(shouldRecordRelease('1.2.0', 'digest', '1.1.0', '1.1.0')).toBe(true)
+  const previous = { release: '1.2.0', digest: 'digest' }
+  expect(shouldRecordRelease('1.2.0', 'digest', '1.1.0', '1.1.0', previous)).toBe(false)
+  expect(() => shouldRecordRelease('1.2.0', 'changed', '1.1.0', '1.1.0', previous)).toThrow('stale')
+  expect(() => shouldRecordRelease('1.2.0', 'digest', '1.1.0', '1.1.0', { ...previous, release: '1.10.0' })).toThrow('stale')
+  expect(shouldRecordRelease('1.10.0', 'new', '1.1.0', '1.1.0', previous)).toBe(true)
+})
 
 it('honors unsigned Windows compression overrides without a release preset', () => {
   const settings = (env: NodeJS.ProcessEnv) => resolveWindowsPackageSettings(
@@ -78,7 +112,7 @@ it.skipIf(process.platform !== 'win32').each(['verified', 'corrupt', 'missing', 
         userDataPath: directory, baseCachePath: directory,
         whenReady: async () => {}, relaunch() {}, quit() {}, onQuit() {},
       })
-      const executor = new ElectronHttpExecutor(null)
+      const executor = new ElectronHttpExecutor()
       Reflect.set(executor, 'createRequest', (options: RequestOptions, callback: (response: IncomingMessage) => void) => request(options, callback))
       Reflect.set(updater, 'httpExecutor', executor)
       updater.autoDownload = false

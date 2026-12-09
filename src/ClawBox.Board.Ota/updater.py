@@ -143,17 +143,20 @@ class Updater:
         board_compatible()
         with fetch(config["url"]) as response:
             data = response.read(MAX_MANIFEST + 1)
-        manifest = read_manifest(data, self.key, config["channel"])
+        manifest = read_manifest(data, self.key)
+        release = manifest["release"]
         checkpoint = checkpoint_path(self.state, config["channel"])
         digest = hashlib.sha256(data).hexdigest()
+        accepted = False
         if checkpoint.exists():
             previous = json.loads(checkpoint.read_text(encoding="utf-8"))
-            if manifest["sequence"] < previous["sequence"] or (
-                manifest["sequence"] == previous["sequence"] and digest != previous["digest"]
-            ):
+            accepted = release == previous["release"]
+            if version(release) < version(previous["release"]) or (accepted and digest != previous["digest"]):
                 raise ValueError("Stale release manifest")
-        write_json(checkpoint, {"sequence": manifest["sequence"], "digest": digest})
-        if manifest["release"] != target or version(target) <= version(self.installed()):
+        installed = version(self.installed())
+        if version(release) >= installed and not accepted:
+            write_json(checkpoint, {"release": release, "digest": digest})
+        if release != target or version(target) <= installed:
             raise ValueError("Selected release is no longer an eligible upgrade")
         return select_artifact(manifest, *BOARD_ARTIFACT)
 

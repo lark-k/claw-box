@@ -17,9 +17,7 @@ def main():
     source.add_argument("--feed", help="Public HTTPS manifest URL")
     source.add_argument("--manifest", type=Path, help="Saved manifest.json")
     parser.add_argument("--key", type=Path, required=True, help="Trusted OTA public PEM")
-    parser.add_argument("--channel", choices=("pilot", "stable"), required=True)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--sequence", type=int, required=True)
     local = parser.add_mutually_exclusive_group()
     local.add_argument("--installer", type=Path, help="Verify only this local Windows installer")
     local.add_argument("--bundle", type=Path, help="Verify only this local RK3568 bundle")
@@ -27,9 +25,9 @@ def main():
 
     key = load_pem_public_key(args.key.read_bytes())
     with (args.manifest.open("rb") if args.manifest else fetch(args.feed)) as source:
-        manifest = read_manifest(source.read(MAX_MANIFEST + 1), key, args.channel, required=RELEASE_ARTIFACTS)
-    if manifest["release"] != args.version or manifest["sequence"] != args.sequence:
-        raise SystemExit("Unexpected release or publication sequence")
+        manifest = read_manifest(source.read(MAX_MANIFEST + 1), key, required=RELEASE_ARTIFACTS)
+    if manifest["release"] != args.version:
+        raise SystemExit("Unexpected release version")
 
     artifacts = manifest["artifacts"]
     if args.installer:

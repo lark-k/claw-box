@@ -104,7 +104,7 @@ function StepIndicator({ step, t }: { step: SetupStep; t: EditorProps['t'] }) {
   </ol>
 }
 
-function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorProps['t']; onFinish?: () => void }) {
+function DesktopBoxSetup({ call, t, onFinish }: { call: NativeCall; t: EditorProps['t']; onFinish: (() => void) | undefined }) {
   const [step, setStep] = useState<SetupStep>('method')
   const [mode, setMode] = useState<ConnectionMode>()
   const [status, setStatus] = useState<BoxStatus>()

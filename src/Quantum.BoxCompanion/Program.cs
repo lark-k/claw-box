@@ -42,6 +42,7 @@ while (await Console.In.ReadLineAsync() is string line)
         string message = error switch
         {
             WirelessException { Code: "bluetooth_off" } => "BLUETOOTH_OFF",
+            WirelessException { Code: "identity_mismatch" or "invalid_signature" } => "盒子身份验证未通过。请在“连接盒子”中核对并重新选择盒子。",
             WirelessException wireless => wireless.Message,
             SetupException setup => setup.Message,
             RuntimeStartupException startup => startup.Message,

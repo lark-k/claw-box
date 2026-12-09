@@ -79,7 +79,13 @@ public sealed class QuantumModelTunnel : IDisposable
             ? !System.Text.RegularExpressions.Regex.IsMatch(target, @"\A(0|[1-9][0-9]{0,7})(\.(0|[1-9][0-9]{0,7})){2}\z")
             : target.Length != 0)
             throw new ArgumentException("Invalid update target.", nameof(target));
-        using HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
+        using HttpClient http = new(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            AllowAutoRedirect = false,
+            // Older OTA controllers close each response without advertising it to the client.
+            PooledConnectionLifetime = TimeSpan.Zero,
+        })
         {
             BaseAddress = new Uri($"http://127.0.0.1:{otaForward.BoundPort}/"),
             Timeout = TimeSpan.FromSeconds(8),
