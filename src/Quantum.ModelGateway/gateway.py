@@ -15,13 +15,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 try:
-    from diagnostic_events import emit, identifier
+    from diagnostic_events import desktop_upload_credentials, emit, identifier
 except ImportError:  # Standalone gateway distributions can omit the diagnostics producer.
     def emit(*_args):
         pass
 
     def identifier(_value):
         return None
+
+    def desktop_upload_credentials():
+        raise ValueError("Log upload is unavailable")
 
 
 AUTO_MODEL = 'quantum-auto'
@@ -163,7 +166,8 @@ class Handler(BaseHTTPRequestHandler):
         self.relay()
 
     def relay(self):
-        accepted, self.pairing_id = client_identity(self.server.config, self.headers.get('Authorization', ''))
+        authorization = self.headers.get('Authorization', '')
+        accepted, self.pairing_id = client_identity(self.server.config, authorization)
         self.operation_id = identifier(self.headers.get('X-Quantum-Operation-Id'))
         if self.headers.get('Origin') or not accepted:
             self.error(401, 'unauthorized')
@@ -174,6 +178,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.error(409, 'release_mismatch')
                 return
             self.path = self.path[len(prefix):]
+        if self.command == 'GET' and self.path == '/v1/diagnostics/credentials':
+            # The shared model token is accepted for model traffic only.
+            if (len(self.headers.get_all('Authorization', [])) != 1
+                    or hmac.compare_digest(authorization.encode(), ('Bearer ' + self.server.config['token']).encode())):
+                self.error(401, 'unauthorized')
+                return
+            try:
+                payload = json.dumps(desktop_upload_credentials(), separators=(',', ':')).encode()
+            except (OSError, ValueError, RecursionError):
+                self.error(503, 'log_upload_credentials_unavailable')
+                return
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if (self.command, self.path) not in {('GET', '/v1/models'), ('POST', '/v1/chat/completions')}:
             self.error(404, 'unsupported_endpoint')
             return

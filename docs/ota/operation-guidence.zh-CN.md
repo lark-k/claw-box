@@ -300,6 +300,8 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 4. **连接盒子并使用 OTA。** 安装完成后，在 Quantum Harness 中打开 **更多 → 连接盒子**，通过以太网或蓝牙配对，按需完成 Wi-Fi 配置，然后检查模型发现和流式对话。后续升级时，打开 **更多 → 连接盒子 → 应用更新**，选择 **检查更新**。如果有符合条件的版本，再选择 **安装更新**。保持桌面应用打开以查看进度。
 
+   配对后，Windows 会自动获取盒子的日志上报凭据并直接上报。请在推广盒子和 Windows 版本前，先部署兼容的日志接收服务。[Windows 日志上报配置](../diagnostic_logs/README.zh-CN.md#配置-windows-桌面端)
+
 ## 阶段 2B：在已安装的设备上重新部署
 
 ### 部署新版

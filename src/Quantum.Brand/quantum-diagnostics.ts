@@ -4,15 +4,18 @@ import { join } from 'node:path'
 
 const levels = ['trace', 'debug', 'info', 'warning', 'error', 'critical', 'off']
 const maxBody = 256 * 1024
-const envelopeBytes = Buffer.byteLength('{"events":[]}')
+const legacyPrefix = '{"events":['
+const envelopeBytes = Buffer.byteLength(legacyPrefix) + 2
 const maxRecordBytes = maxBody - envelopeBytes
 const segmentSize = 5 * 1024 * 1024
-const week = 7 * 86400_000
+export const desktopQueueBytes = 4 * segmentSize
+export const desktopQueueAge = 7 * 86400_000
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const operations = new Set(['discover', 'pair-wired', 'pair-wireless', 'reconnect', 'disconnect', 'ota-start', 'ota-status'])
 type Metadata = { pairingId?: string; operationId?: string }
 type Status = { lastSuccess?: number; failure?: string; outage?: number; outageDrops?: number; dropped: number; pending?: number }
 type RecordLine = { line: string; end: number }
+export type BoxUploadCredential = { endpoint: string; token: string; serialNumber: string }
 
 function read<T>(path: string): T | undefined {
   try { return JSON.parse(readFileSync(path, 'utf8')) as T } catch { return undefined }
@@ -44,9 +47,12 @@ export class QuantumDiagnostics {
   private bytesSinceSend = 0
   private lastStatusWrite = 0
   private readonly cancellation = new AbortController()
+  private prefix = legacyPrefix
 
-  constructor(private readonly dir: string, private readonly version: string, private readonly endpoint: string,
-    private readonly token: string, private readonly send: typeof fetch = fetch) {
+  constructor(private readonly dir: string, private readonly version: string, private endpoint?: string,
+    private token?: string, private readonly send: typeof fetch = fetch,
+    private readonly onRejected?: () => void, private readonly pruneAll?: () => void,
+    private readonly onAccepted?: () => void) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.status = read<Status>(join(dir, 'status.json')) ?? { dropped: 0 }
     this.checkpoint = read(join(dir, 'checkpoint.json'))
@@ -55,6 +61,15 @@ export class QuantumDiagnostics {
       if (data.length && data[data.length - 1] !== 10) truncateSync(join(dir, file), data.lastIndexOf(10) + 1)
     }
     this.schedule(1000 + Math.random() * 2000)
+  }
+
+  useBoxCredential(credential: BoxUploadCredential, desktopInstallationId: string) {
+    this.prefix = JSON.stringify({ serialNumber: credential.serialNumber, desktopInstallationId }).slice(0, -1) + ',"events":['
+    this.endpoint = credential.endpoint
+    this.token = credential.token
+    this.blocked = false
+    this.retryAt = this.failures = this.nextPoll = 0
+    this.schedule(0)
   }
 
   private files() {
@@ -125,16 +140,34 @@ export class QuantumDiagnostics {
   }
 
   private prune() {
-    const files = this.files().map(file => ({ file, size: statSync(join(this.dir, file)).size }))
+    if (this.pruneAll) {
+      this.pruneAll()
+      return
+    }
+    const files = this.segments()
     let total = files.reduce((sum, entry) => sum + entry.size, 0)
     for (const { file, size } of files) {
-      if (total <= 4 * segmentSize && Date.now() - Number(file.slice(0, 16)) <= week) break
-      const offset = this.checkpoint?.file === file ? this.checkpoint.offset : 0
-      this.drop(readFileSync(join(this.dir, file)).subarray(offset).toString().split('\n').length - 1)
-      rmSync(join(this.dir, file))
-      if (this.active === file) this.active = undefined
+      if (total <= desktopQueueBytes && Date.now() - Number(file.slice(0, 16)) <= desktopQueueAge) break
+      this.discardSegment(file)
       total -= size
     }
+  }
+
+  segments() {
+    return this.files().map(file => ({ file, size: statSync(join(this.dir, file)).size }))
+  }
+
+  hasQueuedWrites() {
+    return this.pendingWrites > 0 || this.files().length > 0
+  }
+
+  discardSegment(file: string) {
+    const offset = this.checkpoint?.file === file ? this.checkpoint.offset : 0
+    const path = join(this.dir, file)
+    const dropped = readFileSync(path).subarray(offset).toString().split('\n').length - 1
+    rmSync(path)
+    if (this.active === file) this.active = undefined
+    this.drop(dropped)
   }
 
   private batch() {
@@ -143,10 +176,11 @@ export class QuantumDiagnostics {
     if (file) {
       const data = readFileSync(join(this.dir, file))
       let start = this.checkpoint?.file === file ? this.checkpoint.offset : 0
-      let size = envelopeBytes
+      const envelopeSize = Buffer.byteLength(this.prefix) + 2
+      let size = envelopeSize
       for (let end = data.indexOf(10, start); end !== -1; end = data.indexOf(10, start)) {
         const length = end - start
-        if (!rows.length && length > maxRecordBytes) {
+        if (!rows.length && length + envelopeSize > maxBody) {
           start = end + 1
           this.ack(file, start)
           this.drop(1)
@@ -203,7 +237,7 @@ export class QuantumDiagnostics {
   }
 
   private schedule(delay: number) {
-    if (this.stopped || this.blocked || this.busy) return
+    if (this.stopped || this.blocked || this.busy || !this.endpoint || !this.token) return
     const deadline = Math.max(performance.now() + delay, this.retryAt)
     if (deadline >= this.deadline) return
     clearTimeout(this.timer)
@@ -230,13 +264,13 @@ export class QuantumDiagnostics {
   }
 
   private async deliver(file: string | undefined, rows: RecordLine[]): Promise<boolean> {
-    if (this.stopped || this.blocked || (rows.length && this.threshold() === 6)) return false
+    if (this.stopped || this.blocked || !this.endpoint || !this.token || (rows.length && this.threshold() === 6)) return false
     let response: Response
     try {
       response = await this.send(this.endpoint, {
         method: 'POST', redirect: 'error', signal: AbortSignal.any([this.cancellation.signal, AbortSignal.timeout(15_000)]),
         headers: { Authorization: 'Bearer ' + this.token, 'Content-Type': 'application/json' },
-        body: '{"events":[' + rows.map(row => row.line).join(',') + ']}',
+        body: this.prefix + rows.map(row => row.line).join(',') + ']}',
       })
     } catch { if (!this.stopped) this.fail('network'); return false }
     let body: any
@@ -257,6 +291,7 @@ export class QuantumDiagnostics {
     const status = response.status
     const last = rows.at(-1)
     if (status === 200) {
+      this.onAccepted?.()
       const policy = body?.policy
       const level = levels.indexOf(policy?.minimumSeverity)
       const now = performance.now()
@@ -307,7 +342,10 @@ export class QuantumDiagnostics {
       this.fail('http_' + status)
       return true
     }
-    if (status === 401 || status === 403) this.blocked = true
+    if (status === 401 || status === 403) {
+      this.blocked = true
+      this.onRejected?.()
+    }
     const after = response.headers.get('retry-after')
     const wait = after && /^\d+$/.test(after) ? Number(after) * 1000 : Math.max(0, Date.parse(after ?? '') - Date.now()) || 0
     this.fail('http_' + status, Math.min(wait, 2147483647))

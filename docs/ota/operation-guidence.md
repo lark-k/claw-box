@@ -300,6 +300,8 @@ After the pilot passes on real hardware, run the following in your local PowerSh
 
 4. **Connect the box and use OTA.** After installation, open **More → Connect box** in Quantum Harness. Pair over Ethernet or Bluetooth, complete Wi-Fi setup if needed, then check model discovery and a streaming chat. For later updates, open **More → Connect box → Application updates**, select **Check for updates**, and then **Install update** if an eligible release is offered. Keep the desktop open to follow progress.
 
+   After pairing, Windows automatically obtains the box's log upload credentials and uploads directly. Deploy the compatible log receiver before rolling out the box and Windows releases. [Windows log upload setup](../diagnostic_logs/README.md#windows-desktop-setup)
+
 ## Phase 2B: Redeploy on existing devices
 
 ### Deploy the new version

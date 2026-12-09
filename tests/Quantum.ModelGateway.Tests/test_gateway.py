@@ -1,4 +1,5 @@
 import importlib.util
+from contextlib import closing
 import http.client
 import json
 from pathlib import Path
@@ -110,6 +111,41 @@ class Tests(unittest.TestCase):
         self.assertIn(b'tool_calls', response.readline())
         self.model.release.set()
         self.assertIn(b'[DONE]', response.read())
+
+    def test_upload_credentials_require_individual_gateway_authentication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clients = root / 'clients.json'
+            paired = ['paired-desktop-one-test-secret-123', 'paired-desktop-two-test-secret-123']
+            clients.write_text(json.dumps(dict(zip(('a' * 64, 'b' * 64), paired))))
+            self.relay.config['clientTokensFile'] = str(clients)
+            self.relay.release = '1.2.0'
+            config, serial, token = (root / name for name in ('config.json', 'serial-number', 'token'))
+            endpoint = 'https://logs.example.invalid/api/v1/diagnostics/logs'
+            config.write_text(json.dumps({'enabled': True, 'endpoint': endpoint}))
+            serial.write_text('BOX-FIXTURE-001\n')
+            token.write_text('box-upload-fixture-token')
+
+            def request(credentials, extra=None):
+                with closing(http.client.HTTPConnection('127.0.0.1', self.relay.server_port, timeout=3)) as client:
+                    client.request('GET', '/app/1.2.0/v1/diagnostics/credentials',
+                                   headers={'Authorization': 'Bearer ' + credentials, **(extra or {})})
+                    response = client.getresponse()
+                    return response.status, response.getheader('Cache-Control'), json.loads(response.read())
+
+            with patch.multiple('diagnostic_events', CONFIG_FILE=config, SERIAL_FILE=serial, TOKEN_FILE=token):
+                for auth in (TOKEN, 'wrong', 'box-upload-fixture-token'):
+                    self.assertEqual(request(auth)[0], 401)
+                self.assertEqual(request(paired[0], {'Origin': 'https://example.invalid'})[0], 401)
+                for auth in paired:
+                    self.assertEqual(request(auth), (200, 'no-store', {
+                        'serialNumber': 'BOX-FIXTURE-001', 'endpoint': endpoint, 'token': 'box-upload-fixture-token',
+                    }))
+                token.unlink()
+                status, _, body = request(paired[0])
+                self.assertEqual(status, 503)
+                self.assertNotIn('token', body)
+            self.assertFalse(hasattr(self.model, 'received_auth'))
 
     def test_local_health_does_not_require_upstream_models(self):
         self.model.status = 503

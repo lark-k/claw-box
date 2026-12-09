@@ -36,6 +36,20 @@ def diagnostics_endpoint(value):
     return url
 
 
+def desktop_upload_credentials():
+    config = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or config.get("enabled") is not True:
+        raise ValueError("Log upload is disabled")
+    token = TOKEN_FILE.read_text(encoding="ascii").strip()
+    if not TOKEN_FORMAT.fullmatch(token):
+        raise ValueError("Invalid upload credential")
+    return {
+        "serialNumber": serial_number(SERIAL_FILE.read_text(encoding="utf-8").removesuffix("\n")),
+        "endpoint": diagnostics_endpoint(config.get("endpoint")).geturl(),
+        "token": token,
+    }
+
+
 def running_release(path):
     release = Path(path).resolve().parent.parent
     if release.parent == RELEASE_ROOT and RELEASE_ID.fullmatch(release.name):

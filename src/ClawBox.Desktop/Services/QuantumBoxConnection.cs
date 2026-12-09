@@ -23,7 +23,7 @@ public sealed class QuantumBoxConnection : IDisposable
         public int? ContextWindow { get; set; }
         public Guid? PairingId { get; set; }
     }
-    public sealed class Status(bool connected, string? host, string? model, uint? localPort, string? token, int? contextWindow = null, string? connectionMode = null, Guid? pairingId = null)
+    public sealed class Status(bool connected, string? host, string? model, uint? localPort, string? token, int? contextWindow = null, string? connectionMode = null, Guid? pairingId = null, string? boxIdentity = null)
     {
         public bool Connected { get; } = connected;
         public string? Host { get; } = host;
@@ -31,6 +31,7 @@ public sealed class QuantumBoxConnection : IDisposable
         public uint? LocalPort { get; } = localPort;
         public int? ContextWindow { get; } = contextWindow;
         public Guid? PairingId { get; } = pairingId;
+        public string? BoxIdentity { get; } = boxIdentity;
         public string? ConnectionMode { get; } = connectionMode;
         [JsonIgnore] public string? Token { get; } = token;
     }
@@ -62,7 +63,7 @@ public sealed class QuantumBoxConnection : IDisposable
     {
         bool ssh = tunnel?.Alive == true;
         return new(ssh, profile?.Host, profile?.Model, ssh ? tunnel!.LocalPort : null,
-            ssh ? profile?.Token : null, profile?.ContextWindow, ssh ? "wifi" : null, profile?.PairingId);
+            ssh ? profile?.Token : null, profile?.ContextWindow, ssh ? "wifi" : null, profile?.PairingId, ssh ? profile?.Fingerprint : null);
     }
 
     public Task<JsonElement> UpdateRequest(string operation, string target, CancellationToken cancellation, string? expectedBox = null)

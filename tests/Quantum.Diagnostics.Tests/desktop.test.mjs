@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { QuantumDiagnostics } from '../../src/Quantum.Brand/quantum-diagnostics.ts'
+import { DesktopDiagnosticsSession } from '../../src/Quantum.Brand/quantum-diagnostics-session.ts'
 import { QuantumBoxRouter } from '../../src/Quantum.Brand/box-routing.ts'
 import { boxAutomaticRoute } from '../../src/Quantum.Brand/box-routing-policy.ts'
 
@@ -17,6 +18,171 @@ async function until(predicate) {
   }
   throw new Error('Timed out waiting for diagnostics')
 }
+
+const diagnosticEndpoint = 'https://diagnostics.example/api/v1/diagnostics/logs'
+const protectFixture = {
+  encrypt: text => Buffer.from(text).toString('base64'),
+  decrypt: text => Buffer.from(text, 'base64').toString(),
+}
+const pairedBox = (id, port = 12345) => ({
+  connected: true, boxIdentity: 'SHA256:' + id, localPort: port,
+  token: 'paired-gateway-fixture-' + id,
+})
+const boxCredential = id => ({
+  serialNumber: 'BOX-' + id, endpoint: diagnosticEndpoint, token: 'box-upload-fixture-' + id,
+})
+const warningPolicy = () => Response.json({
+  policy: { minimumSeverity: 'warning', validForSeconds: 900, pollAfterSeconds: 300 },
+})
+
+test('pairing adopts the initial queue and the cached box credential works after an offline restart', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'quantum-desktop-pairing-'))
+  t.after(() => rm(path, { recursive: true, force: true }))
+  const requests = []
+  const sender = async (_url, options) => {
+    requests.push({ ...JSON.parse(options.body), token: options.headers.Authorization })
+    return warningPolicy()
+  }
+  let session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture, async () => boxCredential('A'), sender)
+  try {
+    session.refresh()
+    session.current().record('desktop.update.failed', 'error')
+    await until(async () => (await readdir(join(path, 'spool', 'unassigned'))).some(name => name.endsWith('.jsonl')))
+    assert.deepEqual(requests, [])
+    session.connected(pairedBox('A'))
+    await until(() => requests.some(request => request.events.length))
+    await until(async () => !(await readdir(join(path, 'spool', 'unassigned'))).some(name => name.endsWith('.jsonl')))
+    const [first] = requests.filter(request => request.events.length)
+    const desktopId = await readFile(join(path, 'source-id'), 'ascii')
+    assert.equal(first.desktopInstallationId, desktopId)
+    assert.equal(first.serialNumber, 'BOX-A')
+    assert.equal(first.token, 'Bearer box-upload-fixture-A')
+
+    session.close()
+    session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture,
+      async () => assert.fail('offline desktop asked the box for credentials'), sender)
+    session.refresh()
+    await until(() => requests.some(request => !request.events.length))
+    assert.equal(requests.find(request => !request.events.length).serialNumber, 'BOX-A')
+    session.current().record('desktop.model.stream_failed', 'error')
+    await until(() => requests.some(request => request.events.some(event => event.eventName === 'desktop.model.stream_failed')))
+  } finally {
+    session.close()
+  }
+})
+
+test('a late credential reply cannot cross box queues and a rejected token is fetched again on reconnect', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'quantum-desktop-switch-'))
+  t.after(() => rm(path, { recursive: true, force: true }))
+  let lateA
+  let fetchesA = 0
+  let fetchesB = 0
+  const requests = []
+  const session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture, async connection => {
+    if (connection.gatewayToken.endsWith('-A')) {
+      if (++fetchesA === 1) return new Promise(resolve => { lateA = resolve })
+      return boxCredential('A')
+    }
+    ++fetchesB
+    return { ...boxCredential('B'), token: 'box-upload-fixture-B-' + fetchesB }
+  }, async (_url, options) => {
+    requests.push({ ...JSON.parse(options.body), token: options.headers.Authorization })
+    return options.headers.Authorization === 'Bearer box-upload-fixture-B-1'
+      ? new Response(null, { status: 401 }) : warningPolicy()
+  })
+  try {
+    session.refresh()
+    session.connected(pairedBox('A'))
+    session.current().record('desktop.update.failed', 'error')
+    session.connected(pairedBox('B', 12346))
+    session.current().record('desktop.model.stream_failed', 'error')
+    lateA(boxCredential('A'))
+    await until(() => requests.some(request => request.serialNumber === 'BOX-B' && request.events.length))
+    assert.equal(fetchesA, 1)
+    assert.ok(!requests.some(request => request.serialNumber === 'BOX-A'))
+    await until(async () => (await readdir(join(path, 'box-credentials'))).length === 0)
+    session.connected({ connected: false })
+    session.connected(pairedBox('B', 12347))
+    await until(() => requests.some(request => request.token === 'Bearer box-upload-fixture-B-2' && request.events.length))
+    const [firstB, secondB] = requests.filter(request => request.serialNumber === 'BOX-B' && request.events.length)
+    assert.equal(firstB.events[0].eventId, secondB.events[0].eventId)
+    assert.equal(secondB.events[0].eventName, 'desktop.model.stream_failed')
+
+    session.connected(pairedBox('A'))
+    await until(() => requests.some(request => request.serialNumber === 'BOX-A' && request.events.length))
+    const a = requests.find(request => request.serialNumber === 'BOX-A' && request.events.length)
+    assert.equal(a.events[0].eventName, 'desktop.update.failed')
+  } finally {
+    session.close()
+  }
+})
+
+test('a box without the credential endpoint leaves its queue intact until a later connection can provision it', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'quantum-desktop-older-box-'))
+  t.after(() => rm(path, { recursive: true, force: true }))
+  let available = false
+  let attempts = 0
+  const sent = []
+  const session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture, async () => {
+    ++attempts
+    if (!available) throw new Error('404')
+    return boxCredential('A')
+  }, async (_url, options) => {
+    sent.push(JSON.parse(options.body))
+    return warningPolicy()
+  })
+  try {
+    session.connected(pairedBox('A'))
+    session.current().record('desktop.update.failed', 'error')
+    await until(async () => (await readdir(join(path, 'spool', 'unassigned'))).some(name => name.endsWith('.jsonl')))
+    session.refresh()
+    assert.equal(attempts, 1)
+    assert.deepEqual(sent, [])
+    available = true
+    session.connected(pairedBox('A', 12346))
+    await until(() => sent.some(request => request.events.length))
+    assert.equal(sent.find(request => request.events.length).serialNumber, 'BOX-A')
+  } finally {
+    session.close()
+  }
+})
+
+test('an upgraded desktop drains its legacy queue without attributing new events to the legacy token', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'quantum-desktop-legacy-'))
+  t.after(() => rm(path, { recursive: true, force: true }))
+  const spool = join(path, 'spool')
+  const legacy = new QuantumDiagnostics(spool, '1.3.0')
+  legacy.record('desktop.update.failed', 'error')
+  await until(async () => (await readdir(spool)).some(name => name.endsWith('.jsonl')))
+  legacy.close()
+  const sourceId = randomUUID()
+  await writeFile(join(path, 'configuration.json'), JSON.stringify({
+    sourceId, endpoint: diagnosticEndpoint, token: protectFixture.encrypt('legacy-desktop-fixture-token'),
+  }))
+  const sent = []
+  const session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture, async () => boxCredential('A'),
+    async (_url, options) => {
+      sent.push({ token: options.headers.Authorization, body: JSON.parse(options.body) })
+      return warningPolicy()
+    })
+  try {
+    session.refresh()
+    session.current().record('desktop.model.stream_failed', 'error')
+    await until(() => sent.some(request => request.body.events.length))
+    const original = sent.find(request => request.body.events.length)
+    assert.deepEqual(Object.keys(original.body), ['events'])
+    assert.equal(original.token, 'Bearer legacy-desktop-fixture-token')
+    assert.deepEqual(original.body.events.map(event => event.eventName), ['desktop.update.failed'])
+    session.connected(pairedBox('A'))
+    await until(() => sent.some(request => request.body.serialNumber && request.body.events.length))
+    const delegated = sent.find(request => request.body.serialNumber && request.body.events.length)
+    assert.equal(delegated.body.desktopInstallationId, sourceId)
+    assert.equal(delegated.body.serialNumber, 'BOX-A')
+    assert.deepEqual(delegated.body.events.map(event => event.eventName), ['desktop.model.stream_failed'])
+  } finally {
+    session.close()
+  }
+})
 
 test('desktop replays stable IDs after a lost response and acknowledges the spool', async () => {
   const path = await mkdtemp(join(tmpdir(), 'quantum-desktop-test-'))

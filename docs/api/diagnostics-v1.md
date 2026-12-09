@@ -1,10 +1,10 @@
 # Log Upload API v1
 
-`POST /api/v1/diagnostics/logs` accepts UTF-8 JSON over HTTPS with `Authorization: Bearer <diagnostics-token>` and `Content-Type: application/json`. Managed provisioning associates each credential with a `source` and `sourceId`. For `desktop`, the ID is the installation UUID. For `box`, it is the unique factory serial number. Rotation preserves the binding.
+`POST /api/v1/diagnostics/logs` accepts UTF-8 JSON over HTTPS with `Authorization: Bearer <diagnostics-token>` and `Content-Type: application/json`. Box credentials are bound to the factory serial at provisioning and can authenticate uploads from the box or its paired desktops. During rollout, legacy desktop tokens remain bound to their installation UUID. Rotation preserves the credential binding.
 
-The body has one required `events` array with 0–100 entries and a maximum encoded body size of 256 KiB. An empty array requests policy. The receiver derives source identity from the credential.
+The body has one required `events` array with 0–100 entries and a maximum encoded body size of 256 KiB. An empty array requests policy. The receiver derives the authenticated identity from the credential.
 
-Every box request includes a top-level `serialNumber` read from the box's factory identity file. Use a nonempty printable string without leading or trailing whitespace and at most 128 UTF-8 bytes. The encoded serial and JSON envelope count toward the body size limit. Authenticate the credential and validate the field's format. Accept a reported serial that differs from the authenticated `sourceId` and store both values for audit. Empty box requests still carry the serial and only request policy. Desktop requests retain the `events`-only body.
+Every request that uses a box token includes a top-level `serialNumber` read from the box's factory identity file. Use a nonempty printable string without leading or trailing whitespace and at most 128 UTF-8 bytes. A desktop using a box token also includes `desktopInstallationId` as its persistent installation UUID. That field selects the desktop event allowlist and is client-reported. The receiver accepts a well-formed serial that differs from the authenticated box serial and stores both values for audit. The envelope counts toward the size limit. Empty policy requests carry the same source fields. Legacy desktop credentials continue to use the `events`-only body.
 
 A box policy request has this shape.
 
@@ -12,6 +12,12 @@ For example, a client assigned the fictitious token `example-box-token-7Jk3mR9q`
 
 ```json
 {"serialNumber":"BOX-EXAMPLE-001","events":[]}
+```
+
+A paired desktop uses the same box token with its installation UUID.
+
+```json
+{"serialNumber":"BOX-EXAMPLE-001","desktopInstallationId":"841a538a-5ef7-4d7a-8000-01363626fd1d","events":[]}
 ```
 
 ```json
@@ -59,7 +65,7 @@ The policy uses an inclusive capture threshold. `off` pauses capture and deliver
 | Status | Contract |
 | --- | --- |
 | 400 | Reject the entire batch. Include zero-based `eventIndex` if one event failed validation. The client discards the indexed event and retries the rest. Without a usable index, it discards the batch. |
-| 401, 403 | Pause until provisioning changes. |
+| 401, 403 | Pause delivery. A paired desktop requests fresh credentials from that box on the authenticated connection and retries with backoff. |
 | 413 | Split and retry. Drop an oversized singleton. |
 | 408, 429, 5xx | Retry with backoff and jitter. Honor `Retry-After` when present. |
 
@@ -67,4 +73,8 @@ Validate before inserting. Service errors use `application/problem+json` with a 
 
 ## Storage
 
-Use one `diagnostic_events` table. Store event fields, authenticated `source` and `source_id`, and server UTC `received_at`. For box events, store the request's `serialNumber` in `reported_serial_number`. This field is null for desktop events. The primary key is `(source, source_id, event_id)`. Store attributes in one JSON column. Index `received_at` and retain events for 30 days. Keep credential bindings and capture policy in service configuration.
+Use one `diagnostic_events` collection. Store the event origin in `source`. For requests using a box token, store the credential's serial in `authenticated_box_serial` and the supplied serial in `reported_serial_number`. For a paired desktop, also store `desktop_installation_id`. The receiver uses the authenticated box serial as `source_id` for box-origin events and a composite key of the authenticated box serial and desktop UUID for paired desktop events. Legacy desktop events retain their installation UUID as `source_id`. The deduplication key is `(source, source_id, event_id)`. Store attributes in one object and retain events for 30 days from server UTC `received_at`. Credential registries and capture policy remain separate from event storage.
+
+## Paired box credential endpoint
+
+The desktop main process uses `GET /v1/diagnostics/credentials` on the loopback model gateway through the authenticated SSH tunnel. Release-aware connections add the existing `/app/<release>` prefix. The request uses the pairing's own gateway bearer credential. The gateway returns `200` with `serialNumber`, `endpoint`, and `token` in JSON and `Cache-Control: no-store`. Unavailable provisioning returns `503`; missing or invalid pairing authorization returns `401`.

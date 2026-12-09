@@ -74,6 +74,7 @@ static object Describe(QuantumBoxConnection.Status status) => new
     contextWindow = status.ContextWindow,
     connectionMode = status.ConnectionMode,
     pairingId = status.PairingId,
+    boxIdentity = status.BoxIdentity,
     // This token is for the current computer only and travels solely over the parent pipe.
     token = status.Token,
 };

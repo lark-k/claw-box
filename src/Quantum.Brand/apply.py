@@ -229,13 +229,14 @@ def apply():
         text = text.replace('needsWelcome(', "quantumNeedsWelcome(")
         text = text.replace("let focusPrimaryWindow =", "const quantumNeedsWelcome = (value: Parameters<typeof needsWelcome>[0]) => process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum' && needsWelcome(value)\n\nlet focusPrimaryWindow =", 1)
         text = replace_exact(text, '  let hostEnvironment: NodeJS.ProcessEnv = process.env\n  const prepareHostEnvironment = async (): Promise<void> => { hostEnvironment = await loginShell }',
-            """  const diagnostics = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? startDesktopDiagnostics() : undefined
+            """  const quantumOtaRelease = existsSync(join(process.resourcesPath, 'quantum-ota.json')) ? app.getVersion() : undefined
+  const diagnostics = process.env.DSH_CLIENT_BUILD_PROFILE === 'quantum' ? startDesktopDiagnostics(quantumOtaRelease) : undefined
   let hostEnvironment: NodeJS.ProcessEnv = process.env
   const prepareHostEnvironment = async (): Promise<void> => {
     hostEnvironment = { ...await loginShell, QUANTUM_DIAGNOSTICS_PIPE: diagnostics?.pipe }
   }""")
         text = text.replace('  installDesktopDirectoryPicker(() => mainWindow)', '''  if (diagnostics) {
-    const quantumBox = new QuantumCompanion(existsSync(join(process.resourcesPath, 'quantum-ota.json')) ? app.getVersion() : undefined, diagnostics.companion)
+    const quantumBox = new QuantumCompanion(quantumOtaRelease, diagnostics.companion)
     const quantumOta = new QuantumOta(quantumBox, () => mainWindow, version => prepareUpdateRestart(version, true),
       message => { diagnostics.updateFailed(); publishUpdate({ phase: 'error', failedOperation: 'install', message }) })
     ipcMain.handle('quantum-box:call', (event, request: unknown) => {
@@ -302,7 +303,7 @@ def apply():
     # Compose from the same baseline; the prior product-only pass is an accepted intermediate.
     edit(main, native_identity)
     publish('apps/desktop/src/quantum-companion.ts', (Path(__file__).parent / 'quantum-companion.ts').read_bytes())
-    for source in ('quantum-diagnostics.ts', 'quantum-diagnostics-desktop.ts'):
+    for source in ('quantum-diagnostics.ts', 'quantum-diagnostics-desktop.ts', 'quantum-diagnostics-session.ts'):
         publish(f'apps/desktop/src/{source}', (Path(__file__).parent / source).read_bytes())
     publish('apps/desktop/src/quantum-ota.ts', (Path(__file__).parent / 'quantum-ota.ts').read_bytes())
     publish('apps/desktop/tests/quantum-ota.spec.ts', (Path(__file__).parent / 'quantum-ota.spec.ts').read_bytes())
