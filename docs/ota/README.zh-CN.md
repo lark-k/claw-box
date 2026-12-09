@@ -98,6 +98,8 @@ ClawBox 的每个 OTA 版本包含两个可独立安装的配套软件包。首�
 }
 ```
 
+简化的正文 `{"format":3}` 的 Base64 编码是 `eyJmb3JtYXQiOjN9`。64 字节全零值的编码是 `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==`，仅用来展示签名字段的编码格式。发布文件的正文和签名由发布脚本生成。
+
 将 `payload` 做 Base64 解码，就能看到下面的正文结构。版本号、地址、大小和摘要均为示例。
 
 格式 3 用平铺列表记录发布文件。每条记录用 `target` 标明适用平台或设备，用 `role` 标明文件用途。同一份清单中两者的组合必须唯一。新增支持目标时，添加该目标所需的文件条目，并让对应更新程序按目标和用途选择文件。已有目标沿用相同字段。

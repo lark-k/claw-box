@@ -10,6 +10,7 @@ Windows 上的 Quantum Harness 安装包和 RK3568 盒子上的配套应用包�
 
 ## 目录
 
+- [变量占位符与示例](#变量占位符与示例)
 - [阶段 1：从源代码到 OTA 更新源](#阶段-1从源代码到-ota-更新源)
   - [发布附件与更新源地址](#发布附件与更新源地址)
   - [1. 准备手动发布](#1-准备手动发布)
@@ -36,6 +37,28 @@ Windows 上的 Quantum Harness 安装包和 RK3568 盒子上的配套应用包�
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 ```
+
+## 变量占位符与示例
+
+执行命令前，用实际值替换整个 `<占位符>`，保留代码中的引号。下表中的令牌、域名和路径只用于说明格式。公钥路径按运行命令的系统填写。
+
+| 占位符 | 示例值 |
+| --- | --- |
+| `<release-version>` | `1.5.0` |
+| `<pilot-or-stable>` | `pilot` |
+| `<ota-private-key-pem-path>` | `C:/secure/ota-private.pem` |
+| `<ota-public-key-pem-path>` | `C:/release/ota-public.pem` |
+| `<trusted-ota-public-key-pem-path>` | `/root/ota/ota-public.pem` 或 `C:/release/ota-public.pem` |
+| `<cnb-release-token>` | `example-cnb-release-token` |
+| `<pilot-manifest-path>` | `C:/release/ota/1.5.0/pilot-manifest.json` |
+| `<signed-manifest-path>` | `/root/ota/manifest.json` 或 `C:/release/ota/1.5.0/manifest.json` |
+| `<downloaded-windows-installer-path>` | `C:/Downloads/quantum-harness-1.5.0-win-x64-unsigned.exe` |
+| `<private-model-gateway-config-path>` | `/root/ota/model-gateway.json` |
+| `<factory-box-serial>` | `BOX-EXAMPLE-001` |
+| `<log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
+| `<box-specific-diagnostics-token>` | `example-box-token-7Jk3mR9q` |
+| `<redeployment-backup-directory>` | `/root/clawbox-pre-ota.A1b2C3` |
+| `<feed-config-backup-path>` | `/etc/clawbox-ota/feed.json.backup.A1b2C3` |
 
 ## 阶段 1：从源代码到 OTA 更新源
 
@@ -90,9 +113,9 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 ```powershell
 # 指定即将生成的私钥文件路径。
-$privateKeyPath = 'C:/secure/<ota-private-key>.pem'
+$privateKeyPath = '<ota-private-key-pem-path>'
 # 指定公钥 PEM 的导出路径，供设备初始配置使用。
-$publicKeyPath = 'C:/secure/<ota-public-key>.pem'
+$publicKeyPath = '<ota-public-key-pem-path>'
 # 检查路径是否已有私钥，避免覆盖设备正在信任的密钥。
 if (Test-Path -LiteralPath $privateKeyPath) { throw 'A signing key already exists at this path' }
 # 生成用于签署发布清单的 Ed25519 私钥。
@@ -124,7 +147,7 @@ pwsh -NoProfile -File scripts/ci/Verify.ps1
 
 ```powershell
 # 指定发布脚本签署清单时使用的私钥。
-$env:QUANTUM_OTA_SIGNING_KEY_PATH = 'C:/secure/<ota-private-key>.pem'
+$env:QUANTUM_OTA_SIGNING_KEY_PATH = '<ota-private-key-pem-path>'
 # 设置发布仓库读写权限的 CNB 访问令牌。
 $env:QUANTUM_CNB_RELEASE_TOKEN = '<cnb-release-token>'
 # 设置 Windows 和盒子软件包共用的三段式版本号。
@@ -141,7 +164,7 @@ $releaseVersion = '<release-version>'
 
 ```powershell
 # 续传使用原签名清单和同目录下的 Windows 与 RK3568 产物，跳过构建和打包。
-./scripts/release/Invoke-OtaRelease.ps1 -Channel Pilot -Version $releaseVersion -ResumePilotManifest 'C:/<release-output>/pilot-manifest.json'
+./scripts/release/Invoke-OtaRelease.ps1 -Channel Pilot -Version $releaseVersion -ResumePilotManifest '<pilot-manifest-path>'
 ```
 
 ### 4. 验收试点版本
@@ -158,7 +181,7 @@ $channel = 'pilot'
 $feed = "https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
 # 填写独立获取的公钥，以及预期版本号。
 $verify = @{
-    key = 'C:/<trusted-path>/clawbox-release-key.pem'
+    key = '<trusted-ota-public-key-pem-path>'
     version = '<release-version>'
 }
 # 整理成可复用的脚本参数，供更新源和本地安装包验证使用。
@@ -176,13 +199,13 @@ feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/downloa
 # 填写发布人员提供的版本号。
 release_version='<release-version>'
 # 指定独立于发布文件取得的可信公钥 PEM 路径。
-public_key='/path/to/clawbox-release-key.pem'
+public_key='<trusted-ota-public-key-pem-path>'
 # 从盒子验签，并验证公开发布文件是否与清单一致。
 python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
   --key "$public_key" --version "$release_version"
 ```
 
-验证已保存的清单和对应的公开附件时，用 `--manifest <清单文件路径>` 替换 `--feed`。
+验证已保存的清单和对应的公开附件时，用 `--manifest <signed-manifest-path>` 替换 `--feed`。
 
 #### 4.2 实机验收
 
@@ -212,22 +235,28 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    # 填写预期版本，以便核对清单。
    release_version='<release-version>'
    # 指定独立获取的可信公钥，用于验证清单签名。
-   public_key='/path/to/clawbox-release-key.pem'
+   public_key='<trusted-ota-public-key-pem-path>'
+   # 指定盒子包文件名和下载地址。
+   artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
+   bundle="ClawBox-$release_version-rk3568.tar.gz"
+   gateway_config='<private-model-gateway-config-path>'
+   # 盒子出厂序列号、日志上报 HTTP 或 HTTPS 地址和原始令牌。
+   box_serial='<factory-box-serial>'
+   diagnostics_endpoint='<log-upload-endpoint>'
+   diagnostics_token='<box-specific-diagnostics-token>'
    ```
 
-2. **对盒子执行一次初始配置。** 使用受支持的干净 RK3568 镜像并校准时间。镜像需包含 RK3568 驱动、支持 D-Bus、GLib 和 cryptography 的 Python、支持回环端口转发的 OpenSSH，以及 NetworkManager、BlueZ 和 Avahi。从盒子的源码检出目录运行，沿用第 1 步设置的 Linux 变量，并使用运维人员准备的私有网关配置。初始配置脚本按签名清单验证下载的应用包并启动应用服务和更新器。下方命令会逐一检查三个服务，全部正常时应输出三行 `active`。
+2. **对盒子执行一次初始配置。** 使用受支持的干净 RK3568 镜像并校准时间。镜像需包含 RK3568 驱动、支持 D-Bus、GLib 和 cryptography 的 Python、支持回环端口转发的 OpenSSH，以及 NetworkManager、BlueZ 和 Avahi。从盒子的源码检出目录运行，沿用第 1 步设置的 Linux 变量，并使用运维人员准备的私有网关配置。初始配置脚本按签名清单验证下载的应用包，并启动网络服务、模型网关、日志上报服务和 OTA 更新器。
 
-   ```sh
+   初始化前，在日志接收服务登记 `source=box`、`sourceId=<factory-box-serial>`，并为盒子分配独立的日志上报令牌。在代码块开头填写网关配置路径、序列号、日志上报地址和该盒子的原始令牌，再在盒子上用 Bash 执行。请通过私有运维脚本或配置系统提供实际令牌，避免将其留在终端历史中。脚本会写入设备身份文件、日志上报配置和仅 root 可读写的令牌文件。四项服务都启动后，应输出四行 `active`。随后在接收服务确认该序列号的日志上报请求已被接受。[日志上报指南](../diagnostic_logs/README.zh-CN.md)
+
+   ```bash
    # 任一命令出错即停止，避免下载或校验失败后继续配置。
    set -e
+   set +x
+
    # 为清单和盒子应用包创建临时目录。
    board_stage=$(mktemp -d)
-   # 根据所选版本生成盒子包文件名。
-   bundle="ClawBox-$release_version-rk3568.tar.gz"
-   # 指定该版本的公开附件地址。
-   artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
-   # 指定运维人员准备的私有模型网关配置文件。
-   gateway_config='/path/to/private-model-gateway.json'
    # 通过 HTTPS 保存更新源清单，使用前先在本地验证。
    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
      --output "$board_stage/manifest.json" "$feed"
@@ -240,15 +269,18 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
      --bundle "$board_stage/$bundle"
    # 以管理员权限安装已验证的盒子包，并配置更新源、公钥和网关。
    # 将更新源标识和清单 URL 写入盒子的 /etc/clawbox-ota/feed.json。
-   sudo python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
-     --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
-     --key "$public_key" --gateway-config "$gateway_config"
-   # 检查应用服务和按需更新服务是否运行。
-   for unit in clawbox-network.service quantum-model-gateway.service clawbox-ota.service; do
+   printf '%s\n' "$diagnostics_token" |
+     sudo python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
+       --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
+       --key "$public_key" --gateway-config "$gateway_config" \
+       --box-serial="$box_serial" --diagnostics-endpoint="$diagnostics_endpoint" --diagnostics-token-stdin
+   unset diagnostics_token
+   # 检查网络、网关、日志上报和 OTA 更新器是否运行。
+   for unit in clawbox-network.service quantum-model-gateway.service quantum-diagnostics.service clawbox-ota.service; do
      systemctl is-active "$unit"
    done
    # 查看本次启动的近期服务日志，检查是否有启动错误。
-   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 80
+   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u quantum-diagnostics.service -u clawbox-ota.service -b --no-pager -n 80
    ```
 
 3. **在 Windows 上安装。**
@@ -258,15 +290,17 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    **3.2 校验本地安装包（可选）。** 发布或运维人员可在分发、离线安装或恢复旧版本前，用签名清单核对手头这个 `.exe` 的大小和 SHA-256。双击安装前，从仓库根目录运行以下命令。沿用[发布校验步骤](#41-验证更新源清单和公开附件)中的 `$feed` 和 `$verifyArgs`，填写安装包对应的更新源和版本。
 
    ```powershell
-   $installer = 'C:/<download-directory>/<versioned-installer-filename>.exe'
+   $installer = '<downloaded-windows-installer-path>'
    python -B scripts/release/verify-ota-release.py --feed $feed --installer $installer @verifyArgs
    ```
 
-   如果更新源已指向其他版本，将 `--feed $feed` 换成 `--manifest '<该版本 Release 中已下载的签名清单路径>'`。校验成功会输出 `Verified windows-x64/installer`。
+   如果更新源已指向其他版本，将 `--feed $feed` 换成 `--manifest '<signed-manifest-path>'`。校验成功会输出 `Verified windows-x64/installer`。
 
    **3.3 运行安装包。** 双击 `.exe` 安装。
 
 4. **连接盒子并使用 OTA。** 安装完成后，在 Quantum Harness 中打开 **更多 → 连接盒子**，通过以太网或蓝牙配对，按需完成 Wi-Fi 配置，然后检查模型发现和流式对话。后续升级时，打开 **更多 → 连接盒子 → 应用更新**，选择 **检查更新**。如果有符合条件的版本，再选择 **安装更新**。保持桌面应用打开以查看进度。
+
+   配对后，Windows 会自动获取盒子的日志上报凭据并直接上报。请在推广盒子和 Windows 版本前，先部署兼容的日志接收服务。[Windows 日志上报配置](../diagnostic_logs/README.zh-CN.md#配置-windows-桌面端)
 
 ## 阶段 2B：在已安装的设备上重新部署
 
@@ -274,20 +308,30 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 在盒子本地控制台操作，使用与 OTA 发布版本匹配的源码检出目录。此流程用于两个应用服务均已启用且正在运行的盒子，也适用于已按 `bootstrap-ota.py` 的目录结构安装旧版 OTA 更新器的盒子。开始前退出所有已配对电脑上的 Quantum Harness，完成重新部署后再打开。需要替换 OTA 更新器本身时使用本流程。已配置 OTA 的盒子日常更新应用时，使用阶段 3。
 
-重新部署会保留操作系统、SSH 主机密钥和 NetworkManager 的 Wi-Fi 配置，并重新创建 OTA 和配对状态。开始前先保存可恢复的磁盘镜像。如果操作系统缺少所需的驱动或依赖，请使用干净镜像。合并后的流程尚未在实体盒子上验证。
+重新部署会保留操作系统、SSH 主机密钥、NetworkManager 的 Wi-Fi 配置、盒子身份、日志上报配置、令牌和待上传日志，并重新创建 OTA 和配对状态。开始前先保存可恢复的磁盘镜像。如果操作系统缺少所需的驱动或依赖，请使用干净镜像。重新部署流程尚未在实体盒子上验证。
 
-1. **准备并验证签名发布包。** 将源码检出到旧应用目录之外，在仓库根目录运行 `sudo bash`，进入管理员 Bash。按发布人员的要求将 `channel` 设为 `pilot` 或 `stable`，并填写对应版本号。若在部署前更改更新源，请重新运行准备命令。将可信公钥放在旧应用目录之外。命令会将现有网关配置复制到私有下载目录。如果运维人员提供了新配置，请修改 `gateway_config`。如果所选更新源的清单由腾讯云 COS 托管，把 `feed` 改为实际使用的 HTTPS 清单地址，`artifact_base` 继续使用 CNB 的版本 Release 地址。以下两段命令在同一个终端执行，每段成功后再继续。
+1. **准备并验证签名发布包。** 将源码检出到旧应用目录之外，在仓库根目录运行 `sudo bash`，进入管理员 Bash。按发布人员的要求将 `channel` 设为 `pilot` 或 `stable`，并填写对应版本号。若在部署前更改更新源，请重新运行准备命令。将可信公钥放在旧应用目录之外。命令会将现有网关配置复制到私有下载目录。如果运维人员提供了新配置，请修改 `gateway_config`。如果所选更新源的清单由腾讯云 COS 托管，把 `feed` 改为实际使用的 HTTPS 清单地址，`artifact_base` 继续使用 CNB 的版本 Release 地址。如果盒子首次配置日志上报，请先在接收服务登记出厂序列号，再填写下面的序列号、接收地址和原始令牌。阶段 2B 的命令块在同一个终端按顺序执行，每段成功后再继续。
+
+   在盒子上用 Linux shell 设置第 2 步所需的参数，并在同一个终端继续执行。
 
    ```bash
+   set +x
    # 选择更新源并根据更新源标识生成签名清单地址。
    channel='<pilot-or-stable>'
    feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    release_version='<release-version>'
-   public_key='/path/to/clawbox-release-key.pem'
-   gateway_config='/var/lib/quantum-harness/model-gateway.json'
+   public_key='<trusted-ota-public-key-pem-path>'
    # 根据版本生成盒子包文件名和下载地址。
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
+   gateway_config='/var/lib/quantum-harness/model-gateway.json'
+   # 盒子出厂序列号、日志上报 HTTP 或 HTTPS 地址和原始令牌。已配置日志上报的盒子沿用现有值，无需重新赋值。
+   box_serial='<factory-box-serial>'
+   diagnostics_endpoint='<log-upload-endpoint>'
+   diagnostics_token='<box-specific-diagnostics-token>'
+   ```
+
+   ```bash
    # 创建私有目录保存下载文件。
    stage=$(mktemp -d /root/clawbox-ota-stage.XXXXXX)
    (
@@ -321,10 +365,13 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 2. **备份现有安装并执行 OTA 初始配置。** 命令会检查安装目录和服务单元。已配置 OTA 的盒子还会检查更新器是否已结束当前操作。如果检查失败且尚未输出备份路径，请先处理报告的问题。记下输出的备份路径。如果后续命令失败，使用下方的回滚命令。迁移会保留管理员 SSH 密钥，并清理旧的 ClawBox 配对条目，以便电脑重新配对。
 
+   首次配置日志上报时，此步骤使用第 1 步填写的变量，并在停止服务前检查输入。重新部署后，若已启用日志上报，请在接收服务确认该序列号的请求已被接受。
+
    ```bash
    (
      set -e
      umask 077
+     set +x
      cmp -s -- "$stage/verified-feed" <(printf '%s\n' "$channel" "$feed") ||
        { printf '%s\n' '请先重新运行阶段 2B 的准备命令。' >&2; exit 1; }
      app_units=(clawbox-network.service quantum-model-gateway.service)
@@ -343,6 +390,34 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
        fi
      done
      units=("${app_units[@]}")
+     diagnostics_unit=quantum-diagnostics.service
+     diagnostics_path="/etc/systemd/system/$diagnostics_unit"
+     diagnostics_paths=("$diagnostics_path")
+     bootstrap=(/usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed"
+       --manifest "$stage/manifest.json" --bundle "$stage/$bundle"
+       --key "$public_key" --gateway-config "$stage/model-gateway.json")
+     diagnostics_args=()
+     if [ ! -e /etc/clawbox/serial-number ] && [ ! -e /etc/quantum-diagnostics/config.json ] &&
+        [ ! -e /etc/quantum-diagnostics/token ]; then
+       diagnostics_args=(--box-serial="$box_serial" --diagnostics-endpoint="$diagnostics_endpoint" --diagnostics-token-stdin)
+     fi
+     run_bootstrap() {
+       if [ "${#diagnostics_args[@]}" -gt 0 ]; then
+         printf '%s\n' "$diagnostics_token" | "${bootstrap[@]}" "${diagnostics_args[@]}" "$@"
+       else
+         "${bootstrap[@]}" "$@"
+       fi
+     }
+     run_bootstrap --check-diagnostics
+     if [ -e "$diagnostics_path" ] || [ -L "$diagnostics_path" ]; then
+       units+=("$diagnostics_unit")
+     fi
+     for unit in "${app_units[@]}"; do
+       dropin="/etc/systemd/system/$unit.d/diagnostics.conf"
+       if cmp -s -- "$dropin" <(printf '%s\n' '[Service]' 'Environment=PYTHONPATH=/usr/local/lib/quantum-diagnostics'); then
+         diagnostics_paths+=("$dropin")
+       fi
+     done
      check_ota_idle() {
        /usr/bin/python3 -B -c '
    import json
@@ -386,7 +461,7 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
        /var/lib/clawbox-network /var/lib/quantum-harness \
        /etc/systemd/system/clawbox-network.service \
        /etc/systemd/system/quantum-model-gateway.service \
-       /etc/avahi/services/clawbox.service "${ota_paths[@]}" > "$backup/paths"
+       /etc/avahi/services/clawbox.service "${ota_paths[@]}" "${diagnostics_paths[@]}" > "$backup/paths"
      for unit in "${units[@]}"; do
        test "$(systemctl show -p FragmentPath --value "$unit")" = "/etc/systemd/system/$unit"
        enabled=$(systemctl show -p UnitFileState --value "$unit")
@@ -404,6 +479,9 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
        check_ota_idle
      fi
      systemctl stop "${app_units[@]}"
+     if [ -e "$diagnostics_path" ] || [ -L "$diagnostics_path" ]; then
+       systemctl stop "$diagnostics_unit"
+     fi
      if [ "$ota_count" -ne 0 ]; then
        systemctl stop "${ota_units[1]}"
      fi
@@ -428,16 +506,15 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
      fi
 
      touch "$backup/bootstrap-started"
-     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
-       --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
-       --key "$public_key" --gateway-config "$stage/model-gateway.json"
+     run_bootstrap
      test "$(readlink /opt/clawbox-ota/current)" = "releases/$release_version"
-     for unit in "${app_units[@]}" "${ota_units[@]}"; do
+     for unit in "${app_units[@]}" "$diagnostics_unit" "${ota_units[@]}"; do
        systemctl is-active "$unit"
      done
      systemctl is-enabled clawbox-ota-recover.service
+     systemctl is-enabled quantum-diagnostics.service
      journalctl -u clawbox-network.service -u quantum-model-gateway.service \
-       -u clawbox-ota.service -u clawbox-ota-recover.service -b --no-pager -n 100
+       -u quantum-diagnostics.service -u clawbox-ota.service -u clawbox-ota-recover.service -b --no-pager -n 100
    )
    ```
 
@@ -451,11 +528,11 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 (
   set -e
   umask 077
-  backup='/root/clawbox-pre-ota.REPLACE_ME'
+  backup='<redeployment-backup-directory>'
   test -s "$backup/paths"
   test -s "$backup/units"
   if [ -f "$backup/bootstrap-started" ]; then
-    for unit in clawbox-ota.service clawbox-network.service quantum-model-gateway.service clawbox-ota-recover.service; do
+    for unit in clawbox-ota.service clawbox-network.service quantum-model-gateway.service quantum-diagnostics.service clawbox-ota-recover.service; do
       if [ -f "/etc/systemd/system/$unit" ]; then
         systemctl disable --now "$unit"
       fi
@@ -623,7 +700,7 @@ PY
 ```bash
 (
   set -e
-  backup='/etc/clawbox-ota/feed.json.backup.REPLACE_ME'
+  backup='<feed-config-backup-path>'
   test -f "$backup"
   mv -T -- "$backup" /etc/clawbox-ota/feed.json
   systemctl restart clawbox-ota.service

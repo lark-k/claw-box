@@ -14,6 +14,12 @@ from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+try:
+    from diagnostic_events import emit as diagnostic
+except ImportError:  # Diagnostics can be provisioned separately from the network service.
+    def diagnostic(*_args):
+        pass
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 PREFIX = b"clawbox-network-v1\0"
@@ -230,6 +236,7 @@ class Service:
         # Consume before dispatch, including failures: reconnect never replays a write.
         session.sequence += 1
         session.created = self.clock()
+        operation = None
         try:
             if not session.authenticated:
                 if sequence != 0 or request.get("op") != "authenticate":
@@ -272,10 +279,18 @@ class Service:
                     result = self.model.setup(session.owner)
                 else:
                     raise ProtocolError("unsupported_operation")
+            if operation in ("configure", "connect_saved"):
+                diagnostic("box.network.wifi_changed")
+            elif operation == "model_setup":
+                diagnostic("box.network.paired", result.get("pairingId"))
             return seal(session.outgoing, session.identifier, "server", sequence, {"ok": True, "result": result})
         except ProtocolError as error:
+            if operation in ("configure", "connect_saved"):
+                diagnostic("box.network.wifi_failed")
             return seal(session.outgoing, session.identifier, "server", sequence, {"ok": False, "error": error.code})
         except Exception:
+            if operation in ("configure", "connect_saved"):
+                diagnostic("box.network.wifi_failed")
             # D-Bus exceptions can contain SSID/PSK: never log or return exception text.
             return seal(session.outgoing, session.identifier, "server", sequence, {"ok": False, "error": "operation_failed"})
 

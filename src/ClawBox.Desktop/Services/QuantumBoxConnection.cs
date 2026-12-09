@@ -21,14 +21,17 @@ public sealed class QuantumBoxConnection : IDisposable
         public string Model { get; set; } = "";
         public string Token { get; set; } = "";
         public int? ContextWindow { get; set; }
+        public Guid? PairingId { get; set; }
     }
-    public sealed class Status(bool connected, string? host, string? model, uint? localPort, string? token, int? contextWindow = null, string? connectionMode = null)
+    public sealed class Status(bool connected, string? host, string? model, uint? localPort, string? token, int? contextWindow = null, string? connectionMode = null, Guid? pairingId = null, string? boxIdentity = null)
     {
         public bool Connected { get; } = connected;
         public string? Host { get; } = host;
         public string? Model { get; } = model;
         public uint? LocalPort { get; } = localPort;
         public int? ContextWindow { get; } = contextWindow;
+        public Guid? PairingId { get; } = pairingId;
+        public string? BoxIdentity { get; } = boxIdentity;
         public string? ConnectionMode { get; } = connectionMode;
         [JsonIgnore] public string? Token { get; } = token;
     }
@@ -60,7 +63,7 @@ public sealed class QuantumBoxConnection : IDisposable
     {
         bool ssh = tunnel?.Alive == true;
         return new(ssh, profile?.Host, profile?.Model, ssh ? tunnel!.LocalPort : null,
-            ssh ? profile?.Token : null, profile?.ContextWindow, ssh ? "wifi" : null);
+            ssh ? profile?.Token : null, profile?.ContextWindow, ssh ? "wifi" : null, profile?.PairingId, ssh ? profile?.Fingerprint : null);
     }
 
     public Task<JsonElement> UpdateRequest(string operation, string target, CancellationToken cancellation, string? expectedBox = null)
@@ -152,7 +155,7 @@ public sealed class QuantumBoxConnection : IDisposable
         await BoardSetup.GenerateKey(identity, cancellation);
         QuantumBoxPairingResult paired = await QuantumBoxPairing.PairWireless(address, identity, profile?.Fingerprint, joinSecret, cancellation, wifi, selectedByUser);
         string target = string.IsNullOrWhiteSpace(host) ? paired.Addresses.FirstOrDefault(a => System.Net.IPAddress.TryParse(a, out var ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) ?? "" : host.Trim();
-        Profile next = new() { Host = target, Port = port, Fingerprint = paired.Fingerprint, Model = paired.Model, Token = paired.GatewayToken, ContextWindow = paired.ContextWindow };
+        Profile next = new() { Host = target, Port = port, Fingerprint = paired.Fingerprint, Model = paired.Model, Token = paired.GatewayToken, ContextWindow = paired.ContextWindow, PairingId = paired.PairingId };
         return await RetryWirelessConnection(token => Activate(next, token), cancellation);
     }
 
@@ -209,7 +212,9 @@ public sealed class QuantumBoxConnection : IDisposable
             Fingerprint = fingerprint,
             Model = value.GetProperty("model").GetString() ?? "",
             Token = value.GetProperty("token").GetString() ?? "",
-            ContextWindow = value.TryGetProperty("contextWindow", out JsonElement size) ? size.GetInt32() : null
+            ContextWindow = value.TryGetProperty("contextWindow", out JsonElement size) ? size.GetInt32() : null,
+            PairingId = value.TryGetProperty("pairingId", out JsonElement pairing) && pairing.ValueKind == JsonValueKind.String &&
+                pairing.TryGetGuid(out Guid id) ? id : null
         };
         return await Activate(next, cancellation);
     }
