@@ -22,6 +22,8 @@ def build_bundle(output):
     sources = {
         **{f"network/clawbox_network/{source.name}": source for source in network.glob("*.py")},
         "gateway/model-gateway.py": ROOT / "src/Quantum.ModelGateway/gateway.py",
+        **{f"diagnostics/{name}": ROOT / "src/Quantum.ModelGateway" / name
+           for name in ("diagnostic_events.py", "diagnostics_uploader.py")},
     }
     for name in ("install-plugin.py", "configure-desktop.py"):
         sources[f"network/desktop-assets/{name}"] = ROOT / "scripts/board" / name

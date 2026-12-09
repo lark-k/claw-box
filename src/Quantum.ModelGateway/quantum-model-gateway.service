@@ -4,6 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Environment=PYTHONPATH=/opt/clawbox-ota/current/diagnostics
 Type=simple
 User=root
 ExecStart=/usr/bin/python3 -B /opt/quantum-harness/model-gateway.py --config /var/lib/quantum-harness/model-gateway.json --port 18792

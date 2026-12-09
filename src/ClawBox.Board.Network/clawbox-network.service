@@ -13,6 +13,7 @@ TimeoutStartSec=20
 TimeoutStopSec=55
 User=root
 WorkingDirectory=/opt/clawbox-network
+Environment=PYTHONPATH=/opt/clawbox-ota/current/diagnostics
 ExecStart=/usr/bin/python3 -B -m clawbox_network.ble
 Restart=on-failure
 RestartSec=5

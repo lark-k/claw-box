@@ -1,4 +1,5 @@
 import importlib.util
+from contextlib import closing
 import http.client
 import json
 from pathlib import Path
@@ -7,10 +8,13 @@ import unittest
 import os
 import subprocess
 import tempfile
+import sys
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-spec = importlib.util.spec_from_file_location('gateway', Path(__file__).parents[2] / 'src/Quantum.ModelGateway/gateway.py')
+source_dir = Path(__file__).parents[2] / 'src/Quantum.ModelGateway'
+sys.path.insert(0, str(source_dir))
+spec = importlib.util.spec_from_file_location('gateway', source_dir / 'gateway.py')
 gateway = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gateway)
 TOKEN = 'client-test-token-not-production'
@@ -31,6 +35,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        self.server.received_operation = self.headers.get('X-Quantum-Operation-Id')
         self.server.received = (self.headers.get('Authorization'), self.rfile.read(int(self.headers['Content-Length'])))
         self.send_response(self.server.status)
         self.send_header('Content-Type', 'text/event-stream')
@@ -78,6 +83,24 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.request(token='wrong').status, 401)
         self.assertFalse(hasattr(self.model, 'received'))
 
+    def test_diagnostics_correlate_the_authenticated_pair_without_forwarding_the_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owner = 'a' * 64
+            client = 'paired-credential-test-only-' + 'a' * 32
+            pair = '390e02f4-bbe9-4ba3-aa31-8b307eba5b9a'
+            operation = '38f77abc-2950-428a-91ed-fa44549fc4be'
+            path = Path(directory) / 'clients.json'
+            path.write_text(json.dumps({owner: client}))
+            path.with_name('pairing-' + owner).write_text(pair)
+            self.relay.config['clientTokensFile'] = str(path)
+            self.model.release.set()
+            with patch.object(gateway, 'emit') as emit:
+                result = self.request(token=client, extra={'X-Quantum-Operation-Id': operation})
+                self.assertEqual(result.status, 200)
+                result.read()
+                emit.assert_called_once_with('box.gateway.upstream_selected', pair, operation)
+            self.assertIsNone(self.model.received_operation)
+
     def test_ota_gateway_only_relays_matching_desktop_release(self):
         self.relay.release = "1.2.0"
         for path in ("/v1/chat/completions", "/app/1.1.0/v1/chat/completions"):
@@ -88,6 +111,41 @@ class Tests(unittest.TestCase):
         self.assertIn(b'tool_calls', response.readline())
         self.model.release.set()
         self.assertIn(b'[DONE]', response.read())
+
+    def test_upload_credentials_require_individual_gateway_authentication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clients = root / 'clients.json'
+            paired = ['paired-desktop-one-test-secret-123', 'paired-desktop-two-test-secret-123']
+            clients.write_text(json.dumps(dict(zip(('a' * 64, 'b' * 64), paired))))
+            self.relay.config['clientTokensFile'] = str(clients)
+            self.relay.release = '1.2.0'
+            config, serial, token = (root / name for name in ('config.json', 'serial-number', 'token'))
+            endpoint = 'http://logs.example.invalid:9003/api/v1/diagnostics/logs'
+            config.write_text(json.dumps({'enabled': True, 'endpoint': endpoint}))
+            serial.write_text('BOX-FIXTURE-001\n')
+            token.write_text('box-upload-fixture-token')
+
+            def request(credentials, extra=None):
+                with closing(http.client.HTTPConnection('127.0.0.1', self.relay.server_port, timeout=3)) as client:
+                    client.request('GET', '/app/1.2.0/v1/diagnostics/credentials',
+                                   headers={'Authorization': 'Bearer ' + credentials, **(extra or {})})
+                    response = client.getresponse()
+                    return response.status, response.getheader('Cache-Control'), json.loads(response.read())
+
+            with patch.multiple('diagnostic_events', CONFIG_FILE=config, SERIAL_FILE=serial, TOKEN_FILE=token):
+                for auth in (TOKEN, 'wrong', 'box-upload-fixture-token'):
+                    self.assertEqual(request(auth)[0], 401)
+                self.assertEqual(request(paired[0], {'Origin': 'https://example.invalid'})[0], 401)
+                for auth in paired:
+                    self.assertEqual(request(auth), (200, 'no-store', {
+                        'serialNumber': 'BOX-FIXTURE-001', 'endpoint': endpoint, 'token': 'box-upload-fixture-token',
+                    }))
+                token.unlink()
+                status, _, body = request(paired[0])
+                self.assertEqual(status, 503)
+                self.assertNotIn('token', body)
+            self.assertFalse(hasattr(self.model, 'received_auth'))
 
     def test_local_health_does_not_require_upstream_models(self):
         self.model.status = 503

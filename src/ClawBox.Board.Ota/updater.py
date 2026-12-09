@@ -22,9 +22,11 @@ APP = Path("/opt/clawbox-ota")
 STATE = Path("/var/lib/clawbox-ota")
 CONFIG = Path("/etc/clawbox-ota")
 SERVICES = ("clawbox-network.service", "quantum-model-gateway.service")
+DIAGNOSTICS = "quantum-diagnostics.service"
 NETWORK_FILES = {"__init__.py", "ble.py", "desktop.py", "framing.py", "model.py", "network.py", "protocol.py"}
 DESKTOP_ASSETS = {"install-plugin.py", "configure-desktop.py", "package.json", "openclaw.plugin.json", "index.js", "client.js"}
 REQUIRED = {"gateway/model-gateway.py",
+            "diagnostics/diagnostic_events.py", "diagnostics/diagnostics_uploader.py",
             *(f"network/clawbox_network/{name}" for name in NETWORK_FILES),
             *(f"network/desktop-assets/{name}" for name in DESKTOP_ASSETS)}
 MEMBER = re.compile(r"(?:gateway/model-gateway\.py|network/clawbox_network/[a-z_]+\.py)")
@@ -85,6 +87,13 @@ def systemctl(*args):
     subprocess.run(["/usr/bin/systemctl", *args], check=True, timeout=120)
 
 
+def diagnostics_service(action):
+    try:
+        systemctl(action, DIAGNOSTICS)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Could not {action} {DIAGNOSTICS}: {type(error).__name__}", flush=True)
+
+
 def stop_services():
     systemctl("stop", *SERVICES)
     gateway_result = subprocess.check_output(
@@ -92,6 +101,7 @@ def stop_services():
     )
     if gateway_result.strip() != b"success":
         raise RuntimeError("Gateway did not finish active requests before the stop deadline")
+    diagnostics_service("stop")
 
 
 def healthy():
@@ -188,7 +198,9 @@ class Updater:
     def rollback(self, target, previous):
         self.record("rolling_back", target, previous)
         systemctl("stop", *SERVICES)
+        diagnostics_service("stop")
         self.switch(previous)
+        diagnostics_service("restart")
         systemctl("start", *SERVICES)
         self.check_health()
         self.record("rolled_back", target, previous)
@@ -230,6 +242,7 @@ class Updater:
             activating = True
             stop_services()
             self.switch(target)
+            diagnostics_service("restart")
             systemctl("start", *SERVICES)
             self.record("checking_health", target, previous)
             self.check_health()
