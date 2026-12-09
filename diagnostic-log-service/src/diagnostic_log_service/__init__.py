@@ -1,1 +1,0 @@
-"""ClawBox log upload receiver."""
