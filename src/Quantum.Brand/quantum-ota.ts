@@ -1,22 +1,21 @@
-import { execFile } from 'node:child_process'
-import { createHash, createPublicKey, verify, X509Certificate } from 'node:crypto'
+import { createHash, createPublicKey, verify } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { promisify } from 'node:util'
 import { app, dialog, type BrowserWindow } from 'electron'
 import updaterModule from 'electron-updater'
-import { load } from 'js-yaml'
+import type { NsisUpdater } from 'electron-updater'
 import type { QuantumCompanion } from './quantum-companion.ts'
 
 const versionPattern = /^(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$/u
 type Artifact = { url: string; sha256: string; size: number }
+const windowsRoles = ['installer', 'blockmap', 'update_metadata'] as const
+type WindowsRole = typeof windowsRoles[number]
 type Manifest = {
   release: string
-  sequence: number
-  artifacts: Record<'installer' | 'blockmap' | 'windows_metadata' | 'box_bundle', Artifact>
+  artifacts: Record<WindowsRole, Artifact>
 }
 type Configuration = { url: string; channel: 'pilot' | 'stable'; publicKey: string }
 type FeedConfiguration = { pilot: string; stable: string; publicKey: string }
@@ -24,35 +23,7 @@ type Offer = { desktop: string; box: string; target: string; updateDesktop: bool
 type BoxRelease = { release: string; channel: 'pilot' | 'stable'; identity: string; healthy: boolean; phase: string }
 const activeBoxPhases = new Set(['queued', 'verifying', 'downloading', 'activating', 'checking_health', 'rolling_back'])
 const blockedBoxPhases = new Set([...activeBoxPhases, 'rollback_failed'])
-
-// The upstream verifier can skip checks when PowerShell cannot run. Use a fixed
-// command and require a valid Windows trust result before comparing the publisher.
-export async function verifyWindowsPublisher(publishers: string[], installer: string): Promise<string | null> {
-  const windows = process.env.SystemRoot ?? process.env.WINDIR
-  if (!windows) throw new Error('Windows signature verification is unavailable')
-  const powershell = join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    '$signature = Get-AuthenticodeSignature -LiteralPath $env:QUANTUM_VERIFY_INSTALLER',
-    "if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) { exit 1 }",
-    '[Convert]::ToBase64String($signature.SignerCertificate.RawData)',
-  ].join('\r\n')
-  const { stdout } = await promisify(execFile)(powershell, [
-    '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64'),
-  ], {
-    env: { ...process.env, QUANTUM_VERIFY_INSTALLER: installer, PSModulePath: '' },
-    windowsHide: true, timeout: 20_000, maxBuffer: 64 * 1024,
-  })
-  const subject = new X509Certificate(Buffer.from(stdout.trim(), 'base64')).toLegacyObject().subject
-  const publisher = ['CN', 'O', 'C'].map(key => {
-    const value = subject[key]
-    if (typeof value !== 'string' || value.trim() === '') throw new Error('Invalid installer publisher')
-    const escaped = value.replace(/[\\",;+\x00-\x20]/gu, character =>
-      '\\' + character.charCodeAt(0).toString(16).padStart(2, '0'))
-    return `${key}=${escaped}`
-  }).join(',')
-  return publishers.includes(publisher) ? null : 'Windows installer publisher does not match'
-}
+const maxBlockmapBytes = 16 * 1024 * 1024
 
 function record(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid OTA document')
@@ -96,6 +67,58 @@ function https(value: unknown): URL {
   return url
 }
 
+export function selectWindowsArtifacts(value: unknown, release: string): Manifest['artifacts'] {
+  if (!Array.isArray(value)) throw new Error('Expected a release artifact list')
+  const entries = new Map<string, Artifact>()
+  const token = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/u
+  for (const entry of value) {
+    const artifact = record(entry)
+    const { target, role, url, sha256, size } = artifact
+    if (Object.keys(artifact).length !== 5
+      || typeof target !== 'string' || token.exec(target)?.[0] !== target
+      || typeof role !== 'string' || token.exec(role)?.[0] !== role
+      || typeof url !== 'string' || !https(url).pathname.includes(`/v${release}/`)
+      || typeof sha256 !== 'string' || /^[a-f0-9]{64}$/u.exec(sha256)?.[0] !== sha256
+      || typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0 || size > 2 ** 32)
+      throw new Error('Invalid release artifact')
+    const key = `${target}/${role}`
+    if (entries.has(key)) throw new Error('Duplicate release artifact')
+    entries.set(key, { url, sha256, size })
+  }
+  const artifacts = {} as Manifest['artifacts']
+  for (const role of windowsRoles) {
+    const entry = entries.get(`windows-x64/${role}`)
+    if (entry === undefined) throw new Error(`Missing Windows release artifact: ${role}`)
+    artifacts[role] = entry
+  }
+  return artifacts
+}
+
+export function readReleaseManifest(data: Buffer, publicKey: string): Manifest {
+  const envelope = record(JSON.parse(data.toString('utf8')))
+  if (Object.keys(envelope).length !== 2 || typeof envelope.payload !== 'string' || typeof envelope.signature !== 'string')
+    throw new Error('Invalid OTA envelope')
+  const payload = Buffer.from(envelope.payload, 'base64')
+  const signed = Buffer.concat([Buffer.from('clawbox-ota-manifest-v1\0'), payload])
+  if (!verify(null, signed, publicKey, Buffer.from(envelope.signature, 'base64'))) throw new Error('Release signature is invalid')
+  const body = record(JSON.parse(payload.toString('utf8')))
+  const release = releaseId(body.release)
+  if (Object.keys(body).length !== 5 || body.format !== 3 || body.hardware !== 'rk3568' || body.state_schema !== 1)
+    throw new Error('Invalid release manifest')
+  return { release, artifacts: selectWindowsArtifacts(body.artifacts, release) }
+}
+
+export function shouldRecordRelease(target: string, digest: string, desktop: string, box: string, previous?: unknown): boolean {
+  let newer = true
+  if (previous !== undefined) {
+    const checkpoint = record(previous)
+    const order = compare(target, releaseId(checkpoint.release))
+    if (order < 0 || (order === 0 && digest !== checkpoint.digest)) throw new Error('Release metadata is stale')
+    newer = order > 0
+  }
+  return newer && !planRelease(desktop, box, target).ahead
+}
+
 async function smallDownload(value: string, limit: number): Promise<Buffer> {
   const signal = AbortSignal.timeout(30_000)
   let url = https(value)
@@ -127,12 +150,55 @@ async function smallDownload(value: string, limit: number): Promise<Buffer> {
   throw new Error('Could not download OTA metadata')
 }
 
+export function createWindowsUpdateRelay(metadata: Buffer, blockmap: Artifact) {
+  let verifiedBlockmap: Promise<Buffer> | undefined
+  return createServer((request, response) => {
+    if (request.method !== 'GET') { response.writeHead(404).end(); return }
+    const path = request.url?.split('?')[0]
+    if (path === '/latest.yml') {
+      response.writeHead(200, { 'Content-Type': 'application/yaml', 'Content-Length': metadata.length }).end(metadata)
+    } else if (path === '/blockmap') {
+      verifiedBlockmap ??= (async () => {
+        if (blockmap.size > maxBlockmapBytes) throw new Error('Blockmap exceeds the download limit')
+        const data = await smallDownload(blockmap.url, blockmap.size)
+        if (data.length !== blockmap.size || createHash('sha256').update(data).digest('hex') !== blockmap.sha256)
+          throw new Error('Blockmap failed the signed integrity check')
+        return data
+      })()
+      void verifiedBlockmap.then(data => {
+        response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': data.length }).end(data)
+      }, () => { response.writeHead(502).end() })
+    } else {
+      response.writeHead(404).end()
+    }
+  })
+}
+
+export class VerifiedBlockmapUpdater extends updaterModule.NsisUpdater {
+  blockmapUrl: URL | undefined
+
+  protected override async differentialDownloadInstaller(
+    ...[file, options, path, provider, oldFile]: Parameters<NsisUpdater['differentialDownloadInstaller']>
+  ): Promise<boolean> {
+    const blockmapUrl = this.blockmapUrl
+    if (blockmapUrl === undefined) return true
+    // The pinned updater reads the provider from options inside its differential hook.
+    const verifiedProvider = Object.create(provider) as typeof provider
+    verifiedProvider.getBlockMapFiles = async (...args) => {
+      const [oldBlockmapUrl] = await provider.getBlockMapFiles(...args)
+      return [oldBlockmapUrl!, blockmapUrl]
+    }
+    const verifiedOptions = { ...options, updateInfoAndProvider: { ...options.updateInfoAndProvider, provider: verifiedProvider } }
+    return super.differentialDownloadInstaller(file, verifiedOptions, path, verifiedProvider, oldFile)
+  }
+}
+
 export class QuantumOta {
   private status = { phase: 'idle', progress: 0 }
   private running: Promise<void> | undefined
   private manifestQueue = Promise.resolve()
   private readonly configPath = join(process.resourcesPath, 'quantum-ota.json')
-  private readonly updater = new updaterModule.NsisUpdater()
+  private readonly updater = new VerifiedBlockmapUpdater()
 
   constructor(
     private readonly box: QuantumCompanion,
@@ -143,7 +209,6 @@ export class QuantumOta {
     this.updater.autoDownload = false
     this.updater.autoInstallOnAppQuit = false
     this.updater.disableWebInstaller = true
-    this.updater.verifyUpdateCodeSignature = verifyWindowsPublisher
     this.updater.on('error', error => {
       if (this.status.phase === 'installing_windows') {
         this.status = { phase: 'failed', progress: 0 }
@@ -166,46 +231,26 @@ export class QuantumOta {
     return { pilot: config.pilot, stable: config.stable, publicKey: config.publicKey }
   }
 
-  private async manifest(config: Configuration): Promise<Manifest> {
-    const pending = this.manifestQueue.then(() => this.readManifest(config))
+  private async manifest(config: Configuration, desktop: string, box: string): Promise<Manifest> {
+    const pending = this.manifestQueue.then(() => this.readManifest(config, desktop, box))
     this.manifestQueue = pending.then(() => {}, () => {})
     return pending
   }
 
-  private async readManifest(config: Configuration): Promise<Manifest> {
+  private async readManifest(config: Configuration, desktop: string, box: string): Promise<Manifest> {
     const data = await smallDownload(config.url, 64 * 1024)
-    const envelope = record(JSON.parse(data.toString('utf8')))
-    if (typeof envelope.payload !== 'string' || typeof envelope.signature !== 'string') throw new Error('Invalid OTA envelope')
-    const payload = Buffer.from(envelope.payload, 'base64')
-    const signed = Buffer.concat([Buffer.from('clawbox-ota-manifest-v1\0'), payload])
-    if (!verify(null, signed, config.publicKey, Buffer.from(envelope.signature, 'base64'))) throw new Error('Release signature is invalid')
-    const body = record(JSON.parse(payload.toString('utf8')))
-    const target = releaseId(body.release)
-    if (body.format !== 1 || body.channel !== config.channel || body.hardware !== 'rk3568' || body.state_schema !== 1
-      || typeof body.sequence !== 'number' || !Number.isSafeInteger(body.sequence) || body.sequence <= 0
-      || typeof body.expires !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(body.expires)
-      || !(Date.parse(body.expires) > Date.now())) throw new Error('Invalid or expired release manifest')
-    const raw = record(body.artifacts)
-    const artifacts = {} as Manifest['artifacts']
-    for (const name of ['installer', 'blockmap', 'windows_metadata', 'box_bundle'] as const) {
-      const artifact = record(raw[name])
-      if (typeof artifact.url !== 'string' || !https(artifact.url).pathname.includes(`/v${target}/`)
-        || typeof artifact.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(artifact.sha256)
-        || typeof artifact.size !== 'number' || !Number.isSafeInteger(artifact.size)
-        || artifact.size <= 0 || artifact.size > 2 ** 32) throw new Error('Invalid release artifact')
-      artifacts[name] = { url: artifact.url, sha256: artifact.sha256, size: artifact.size }
-    }
-    const checkpoint = join(app.getPath('userData'), `clawbox-ota-${config.channel}.json`)
+    const manifest = readReleaseManifest(data, config.publicKey)
+    const checkpoint = join(app.getPath('userData'), `clawbox-ota-v3-${config.channel}.json`)
     const digest = createHash('sha256').update(data).digest('hex')
+    let previous: unknown
     try {
-      const previous = JSON.parse(await readFile(checkpoint, 'utf8')) as { sequence: number; digest: string }
-      if (body.sequence < previous.sequence || (body.sequence === previous.sequence && digest !== previous.digest))
-        throw new Error('Release metadata is stale')
-      if (body.sequence === previous.sequence) return { release: target, sequence: body.sequence, artifacts }
+      previous = JSON.parse(await readFile(checkpoint, 'utf8')) as unknown
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    await writeFile(checkpoint + '.new', JSON.stringify({ sequence: body.sequence, digest }))
-    await rename(checkpoint + '.new', checkpoint)
-    return { release: target, sequence: body.sequence, artifacts }
+    if (shouldRecordRelease(manifest.release, digest, desktop, box, previous)) {
+      await writeFile(checkpoint + '.new', JSON.stringify({ release: manifest.release, digest }))
+      await rename(checkpoint + '.new', checkpoint)
+    }
+    return manifest
   }
 
   private async boxRelease(): Promise<BoxRelease> {
@@ -233,8 +278,9 @@ export class QuantumOta {
     const config = await this.configuration()
     if (config === undefined) return undefined
     const box = await this.boxRelease()
-    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey })
-    return planRelease(app.getVersion(), box.release, manifest.release)
+    const desktop = app.getVersion()
+    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey }, desktop, box.release)
+    return planRelease(desktop, box.release, manifest.release)
   }
 
   async start(expected: unknown) {
@@ -251,15 +297,27 @@ export class QuantumOta {
     const config = await this.configuration()
     if (config === undefined) throw new Error('OTA is unavailable in this build')
     const box = await this.boxRelease()
-    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey })
-    const offer = planRelease(app.getVersion(), box.release, manifest.release)
+    const desktop = app.getVersion()
+    const manifest = await this.manifest({ url: config[box.channel], channel: box.channel, publicKey: config.publicKey }, desktop, box.release)
+    const offer = planRelease(desktop, box.release, manifest.release)
     if (target !== offer.target || offer.ahead || !(offer.updateBox || offer.updateDesktop)) throw new Error('Check for updates again')
     const parent = this.window()
     if (parent === undefined) throw new Error('Update confirmation is unavailable')
+    const chinese = app.getLocale().toLowerCase().startsWith('zh')
+    const destination = offer.updateBox ? (offer.updateDesktop ? '盒子和 Windows' : '盒子') : 'Windows'
+    const detail = [
+      offer.updateDesktop && (chinese
+        ? '更新准备好后，应用会关闭，由 Windows 安装器显示进度。安装完成后可从完成页面重新打开应用。'
+        : 'Quantum Harness will close when the update is ready. The Windows installer will show progress and let you reopen the app when it finishes.'),
+      offer.updateBox && (chinese
+        ? '其他已配对的电脑可能暂时无法访问盒子，直到它们也完成更新。'
+        : 'Other paired PCs may temporarily lose access until they update.'),
+    ].filter(Boolean).join('\n\n')
     const confirmation = await dialog.showMessageBox(parent, {
-      type: 'warning', buttons: ['Install update', 'Cancel'], defaultId: 1, cancelId: 1,
-      message: `Install release ${target} on ${offer.updateBox ? (offer.updateDesktop ? 'the box and Windows' : 'the box') : 'Windows'}?`,
-      ...offer.updateBox ? { detail: 'Other paired PCs may temporarily lose access until they update.' } : {},
+      type: 'warning', buttons: chinese ? ['安装更新', '取消'] : ['Install update', 'Cancel'], defaultId: 1, cancelId: 1,
+      message: chinese ? `将${destination}更新到 ${target}？`
+        : `Install release ${target} on ${offer.updateBox ? (offer.updateDesktop ? 'the box and Windows' : 'the box') : 'Windows'}?`,
+      detail,
     })
     if (confirmation.response !== 0) return
     const installerPath = offer.updateDesktop ? await this.downloadWindows(manifest) : undefined
@@ -282,8 +340,8 @@ export class QuantumOta {
         }
         await verifyInstallerFile(installerPath, manifest.artifacts.installer)
         await verifyBox()
-        this.status = { phase: 'installing_windows', progress: 100 }
-        this.updater.quitAndInstall(true, true)
+        this.status = { phase: 'installing_windows', progress: 0 }
+        this.updater.quitAndInstall(false)
       } catch (error) {
         this.restoreWorkspaceAfterFailedHandoff(error instanceof Error ? error.message : 'Windows installation failed.')
         throw error
@@ -295,11 +353,7 @@ export class QuantumOta {
 
   private async downloadWindows(manifest: Manifest) {
     this.status = { phase: 'downloading_windows', progress: 0 }
-    const updaterConfig = record(load(await readFile(join(process.resourcesPath, 'app-update.yml'), 'utf8')))
-    const publishers = typeof updaterConfig.publisherName === 'string' ? [updaterConfig.publisherName] : updaterConfig.publisherName
-    if (!Array.isArray(publishers) || publishers.length === 0 || !publishers.every(name => typeof name === 'string' && name.trim().length > 0))
-      throw new Error('This build is missing its Windows update publisher')
-    const { windows_metadata: meta, installer } = manifest.artifacts
+    const { update_metadata: meta, installer, blockmap } = manifest.artifacts
     // The signed release job writes JSON, a subset of YAML, with absolute artifact URLs.
     const metadata = await smallDownload(meta.url, Math.min(meta.size, 64 * 1024))
     if (metadata.length !== meta.size || createHash('sha256').update(metadata).digest('hex') !== meta.sha256)
@@ -308,10 +362,7 @@ export class QuantumOta {
     if (update.version !== manifest.release || !Array.isArray(update.files) || update.files.length !== 1
       || record(update.files[0]).url !== installer.url || update.path !== installer.url)
       throw new Error('Windows metadata does not match the release')
-    const server = createServer((request, response) => {
-      if (request.method !== 'GET' || request.url?.split('?')[0] !== '/latest.yml') { response.writeHead(404).end(); return }
-      response.writeHead(200, { 'Content-Type': 'application/yaml', 'Content-Length': metadata.length }).end(metadata)
-    })
+    const server = createWindowsUpdateRelay(metadata, blockmap)
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     try {
       const address = server.address()
@@ -322,14 +373,16 @@ export class QuantumOta {
       const selected = await this.updater.checkForUpdates()
       if (!selected?.isUpdateAvailable || selected.updateInfo.version !== manifest.release)
         throw new Error('Windows updater rejected the selected release')
+      this.updater.blockmapUrl = new URL(`http://127.0.0.1:${address.port}/blockmap`)
       const files = await this.updater.downloadUpdate()
       this.status = { phase: 'verifying_windows', progress: 100 }
       if (files.length !== 1) throw new Error('Windows updater returned an unexpected package')
       await verifyInstallerFile(files[0]!, installer)
-      if (await this.updater.verifyUpdateCodeSignature(publishers, files[0]!) !== null)
-        throw new Error('Windows installer publisher verification failed')
       return files[0]!
-    } finally { server.close() }
+    } finally {
+      this.updater.blockmapUrl = undefined
+      server.close()
+    }
   }
 
   private async updateBox(target: string, boxIdentity: string) {

@@ -13,5 +13,5 @@ main:
         tags:
           - clawbox-ota-windows
       stages:
-        - name: Sign and publish stable metadata
+        - name: Publish the tested manifest to stable
           script: pwsh -NoProfile -File scripts/release/Invoke-OtaRelease.ps1 -Channel Stable

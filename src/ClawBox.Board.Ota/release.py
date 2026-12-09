@@ -1,7 +1,7 @@
 """Signed release metadata shared by the board updater and release tooling."""
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -12,17 +12,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 
 MANIFEST_CONTEXT = b"clawbox-ota-manifest-v1\0"
-BUNDLE_CONTEXT = b"clawbox-ota-bundle-digest-v1\0"
 MAX_MANIFEST = 64 * 1024
-ARTIFACTS = frozenset(("installer", "blockmap", "windows_metadata", "box_bundle"))
+WINDOWS_TARGET = "windows-x64"
+BOARD_TARGET = "rk3568"
+BOARD_ARTIFACT = (BOARD_TARGET, "bundle")
+RELEASE_ARTIFACTS = frozenset({
+    BOARD_ARTIFACT,
+    (WINDOWS_TARGET, "installer"),
+    (WINDOWS_TARGET, "blockmap"),
+    (WINDOWS_TARGET, "update_metadata"),
+})
 VERSION = re.compile(r"(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+ARTIFACT_TOKEN = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 
 
 def checkpoint_path(state, channel):
     if channel not in ("pilot", "stable"):
         raise ValueError("Unsupported release channel")
-    return state / f"feed-checkpoint-{channel}.json"
+    return state / f"feed-checkpoint-v3-{channel}.json"
 
 
 def version(value):
@@ -76,7 +84,18 @@ def decode(value, size=None):
     return result
 
 
-def read_manifest(data, key: Ed25519PublicKey, channel, now=None):
+def artifact_key(artifact):
+    return artifact["target"], artifact["role"]
+
+
+def select_artifact(manifest, target, role):
+    for artifact in manifest["artifacts"]:
+        if artifact_key(artifact) == (target, role):
+            return artifact
+    raise ValueError(f"Missing release artifact for {target}/{role}")
+
+
+def read_manifest(data, key: Ed25519PublicKey, *, required=(BOARD_ARTIFACT,), legacy_channel=None):
     if len(data) > MAX_MANIFEST:
         raise ValueError("Manifest exceeds limit")
     envelope = parse_json(data)
@@ -85,33 +104,39 @@ def read_manifest(data, key: Ed25519PublicKey, channel, now=None):
     payload = decode(envelope["payload"])
     key.verify(decode(envelope["signature"], 64), MANIFEST_CONTEXT + payload)
     manifest = parse_json(payload)
-    if not isinstance(manifest, dict) or manifest.keys() != {
-        "format", "channel", "sequence", "expires", "release", "hardware", "state_schema", "artifacts"
-    }:
+    if not isinstance(manifest, dict) or type(manifest.get("format")) is not int:
+        raise ValueError("Unsupported manifest format")
+    fields = {"format", "release", "hardware", "state_schema", "artifacts"}
+    if manifest["format"] == 2 and legacy_channel in ("pilot", "stable"):
+        # Only the publisher reads this format to establish the previous release during cutover.
+        if manifest.keys() != fields | {"channel", "sequence", "expires"} or manifest["channel"] != legacy_channel:
+            raise ValueError("Invalid legacy manifest fields or channel")
+        if type(manifest["sequence"]) is not int or not 0 < manifest["sequence"] <= 2**53 - 1:
+            raise ValueError("Invalid legacy publication sequence")
+        expiry = manifest["expires"]
+        if not isinstance(expiry, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", expiry):
+            raise ValueError("Expected a legacy UTC expiry")
+        datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+    elif manifest["format"] != 3:
+        raise ValueError("Unsupported manifest format")
+    elif manifest.keys() != fields:
         raise ValueError("Invalid manifest fields")
-    if type(manifest["format"]) is not int or manifest["format"] != 1 or manifest["channel"] != channel:
-        raise ValueError("Unsupported manifest format or channel")
-    if type(manifest["sequence"]) is not int or not 0 < manifest["sequence"] <= 2**53 - 1:
-        raise ValueError("Invalid publication sequence")
-    if not isinstance(manifest["expires"], str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", manifest["expires"]
-    ):
-        raise ValueError("Expected a UTC expiry")
-    expires = datetime.fromisoformat(manifest["expires"].replace("Z", "+00:00"))
-    if expires <= (now or datetime.now(timezone.utc)):
-        raise ValueError("Expired release manifest")
     version(manifest["release"])
     if manifest["hardware"] != "rk3568" or type(manifest["state_schema"]) is not int or manifest["state_schema"] != 1:
         raise ValueError("Unsupported hardware or persistent-state schema")
     artifacts = manifest["artifacts"]
-    if not isinstance(artifacts, dict) or artifacts.keys() != ARTIFACTS:
-        raise ValueError("Incomplete release artifacts")
-    for name, artifact in artifacts.items():
-        fields = {"url", "sha256", "size"}
-        if name == "box_bundle":
-            fields.add("signature")
-        if not isinstance(artifact, dict) or artifact.keys() != fields:
+    if not isinstance(artifacts, list):
+        raise ValueError("Expected a release artifact list")
+    seen = set()
+    for artifact in artifacts:
+        if not isinstance(artifact, dict) or artifact.keys() != {"target", "role", "url", "sha256", "size"}:
             raise ValueError("Invalid artifact fields")
+        identity = artifact_key(artifact)
+        if any(not isinstance(value, str) or not ARTIFACT_TOKEN.fullmatch(value) for value in identity):
+            raise ValueError("Invalid artifact target or role")
+        if identity in seen:
+            raise ValueError("Duplicate release artifact")
+        seen.add(identity)
         url = https_url(artifact["url"])
         if f'/v{manifest["release"]}/' not in urlsplit(url).path:
             raise ValueError("Artifact URL must identify this release")
@@ -119,8 +144,8 @@ def read_manifest(data, key: Ed25519PublicKey, channel, now=None):
             raise ValueError("Invalid artifact digest")
         if type(artifact["size"]) is not int or not 0 < artifact["size"] <= 2**32:
             raise ValueError("Invalid artifact size")
-        if name == "box_bundle":
-            key.verify(decode(artifact["signature"], 64), BUNDLE_CONTEXT + bytes.fromhex(artifact["sha256"]))
+    if not seen.issuperset(required):
+        raise ValueError("Incomplete release artifacts")
     return manifest
 
 

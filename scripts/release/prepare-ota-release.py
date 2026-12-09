@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/ClawBox.Board.Ota"))
-from release import BUNDLE_CONTEXT, MANIFEST_CONTEXT, https_url, read_manifest, version
+from release import BOARD_ARTIFACT, MANIFEST_CONTEXT, RELEASE_ARTIFACTS, WINDOWS_TARGET, https_url, read_manifest, version
 
 
 def build_bundle(output):
@@ -43,30 +43,34 @@ def sign_manifest(args):
     key = load_pem_private_key(args.key.read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("The OTA signing credential must be an Ed25519 private key")
-    artifacts = {}
-    for name in ("installer", "blockmap", "windows_metadata", "box_bundle"):
-        path = getattr(args, name)
+    artifacts = []
+    files = (
+        ((WINDOWS_TARGET, "installer"), args.installer),
+        ((WINDOWS_TARGET, "blockmap"), args.blockmap),
+        ((WINDOWS_TARGET, "update_metadata"), args.windows_metadata),
+        (BOARD_ARTIFACT, args.box_bundle),
+    )
+    for (target, role), path in files:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Missing or unsafe artifact: {path}")
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").digest()
-        artifacts[name] = {
+        artifacts.append({
+            "target": target,
+            "role": role,
             "url": f"{args.artifact_base.rstrip('/')}/{quote(path.name, safe='')}",
             "size": path.stat().st_size,
             "sha256": digest.hex(),
-        }
-        if name == "box_bundle":
-            artifacts[name]["signature"] = base64.b64encode(key.sign(BUNDLE_CONTEXT + digest)).decode("ascii")
+        })
     manifest = {
-        "format": 1, "release": args.release, "channel": args.channel, "expires": args.expires,
-        "sequence": args.sequence, "hardware": "rk3568", "state_schema": 1, "artifacts": artifacts,
+        "format": 3, "release": args.release, "hardware": "rk3568", "state_schema": 1, "artifacts": artifacts,
     }
     payload = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     envelope = json.dumps({
         "payload": base64.b64encode(payload).decode("ascii"),
         "signature": base64.b64encode(key.sign(MANIFEST_CONTEXT + payload)).decode("ascii"),
     }).encode()
-    read_manifest(envelope, key.public_key(), args.channel)
+    read_manifest(envelope, key.public_key(), required=RELEASE_ARTIFACTS)
     with args.output.open("xb") as output:
         output.write(envelope + b"\n")
 
@@ -109,9 +113,6 @@ def main():
     config.add_argument("--output", type=Path, required=True)
     sign = commands.add_parser("sign")
     sign.add_argument("--release", required=True)
-    sign.add_argument("--channel", choices=("pilot", "stable"), required=True)
-    sign.add_argument("--sequence", type=int, required=True)
-    sign.add_argument("--expires", required=True, help="UTC timestamp ending with Z")
     sign.add_argument("--artifact-base", required=True, help="Versioned HTTPS attachment directory")
     for name in ("installer", "blockmap", "windows-metadata", "box-bundle", "key", "output"):
         sign.add_argument("--" + name, type=Path, required=True)
