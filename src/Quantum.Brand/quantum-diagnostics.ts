@@ -26,7 +26,7 @@ function save(path: string, value: unknown) {
 export class QuantumDiagnostics {
   private timer?: ReturnType<typeof setTimeout>
   private startupTimer?: ReturnType<typeof setTimeout>
-  private startupAt?: string
+  private startupAt: string | undefined
   private startupDeadline = 0
   private deadline = Infinity
   private busy = false
@@ -38,7 +38,7 @@ export class QuantumDiagnostics {
   private policy = { level: 3, expiry: 0 }
   private status: Status
   private checkpoint: { file: string; offset: number } | undefined
-  private active?: string
+  private active: string | undefined
   private pendingWrites = 0
   private queuedSinceSend = 0
   private bytesSinceSend = 0
@@ -114,7 +114,7 @@ export class QuantumDiagnostics {
     const { operation, outcome, pairingId } = value as Record<string, unknown>
     if (typeof operation !== 'string' || !operations.has(operation) || !['ok', 'failed', 'timeout'].includes(String(outcome))) return
     this.record('desktop.companion.operation', outcome === 'ok' ? 'info' : 'warning',
-      { operation, outcome: String(outcome) }, { pairingId: typeof pairingId === 'string' ? pairingId : undefined })
+      { operation, outcome: String(outcome) }, typeof pairingId === 'string' ? { pairingId } : {})
   }
 
   close() {

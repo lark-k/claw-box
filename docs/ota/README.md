@@ -98,6 +98,8 @@ The published `manifest.json` has exactly these two top-level fields. Both value
 }
 ```
 
+For a Base64 format example, `eyJmb3JtYXQiOjN9` encodes the abbreviated payload `{"format":3}`, and `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==` encodes 64 zero bytes. The release script generates the published payload and signature.
+
 Decoding `payload` reveals the JSON structure below. The release, URLs, sizes, and digests are illustrative.
 
 Format 3 uses a flat artifact list. Each entry identifies its intended platform or device with `target` and its purpose with `role`. The pair is unique within a manifest. To add a supported target, add entries with its target name and the roles it needs, then teach its updater to select those entries. Existing targets keep the same fields.

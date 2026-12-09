@@ -16,7 +16,38 @@ import diagnostic_events
 from diagnostics_uploader import MAX_BODY, Uploader, https_post
 
 
+SERIAL = "BOX-EXAMPLE-001"
+
+
 class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_events_keep_producer_release_across_uploader_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Uploader(directory, "1.4.0", None, serial=SERIAL)
+            worker.receive({"eventName": "box.gateway.stream_failed", "version": "1.3.0"})
+            worker = Uploader(directory, "1.5.0", None, serial=SERIAL)
+            worker.receive({"eventName": "box.network.wifi_failed", "version": "1.5.0"})
+            worker.record("diagnostics.upload_recovered", "warning")
+            events = [json.loads(row) for file in worker.files() for row in file.read_bytes().splitlines()]
+            self.assertEqual({event["eventName"]: event["version"] for event in events}, {
+                "box.gateway.stream_failed": "1.3.0",
+                "box.network.wifi_failed": "1.5.0",
+                "diagnostics.upload_recovered": "1.5.0",
+            })
+
+    async def test_producer_derives_release_from_its_installed_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            releases = Path(directory) / "releases"
+            release_module = releases / "1.4.0" / "diagnostics" / "diagnostic_events.py"
+            with patch("diagnostic_events.RELEASE_ROOT", releases):
+                self.assertEqual("1.4.0", diagnostic_events.running_release(release_module))
+                self.assertIsNone(diagnostic_events.running_release(Path(directory) / "legacy" / "diagnostic_events.py"))
+            with patch("diagnostic_events.VERSION", "1.4.0"), \
+                 patch.object(diagnostic_events.socket, "AF_UNIX", 1, create=True), \
+                 patch("diagnostic_events.socket.socket") as create_socket:
+                diagnostic_events.emit("box.gateway.stream_failed")
+                payload, _ = create_socket.return_value.__enter__.return_value.sendto.call_args.args
+                self.assertEqual("1.4.0", json.loads(payload)["version"])
+
     async def test_box_posts_the_contract_to_a_receiver(self):
         received = []
 
@@ -38,17 +69,43 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             thread.start()
             try:
                 endpoint = urlsplit(f"https://127.0.0.1:{server.server_port}/api/v1/diagnostics/logs")
-                worker = Uploader(directory, "1.4.0", https_post(endpoint, "box-fixture"))
+                worker = Uploader(directory, "1.4.0", https_post(endpoint, "box-fixture"), serial=SERIAL)
                 worker.receive({"eventName": "box.gateway.stream_failed"})
                 file, rows, _ = worker.batch()
                 with patch("diagnostics_uploader.http.client.HTTPSConnection", http.client.HTTPConnection):
                     self.assertTrue(await worker.deliver(file, rows))
+                    self.assertTrue(await worker.deliver(None, []))
                 self.assertEqual("box.gateway.stream_failed", received[0]["events"][0]["eventName"])
+                self.assertEqual(SERIAL, received[0]["serialNumber"])
+                self.assertEqual({"serialNumber": SERIAL, "events": []}, received[1])
                 self.assertEqual(6, worker.level())
                 self.assertEqual([], worker.batch()[1])
             finally:
                 server.shutdown()
                 thread.join()
+
+    async def test_batch_limit_includes_json_encoded_serial(self):
+        requests = []
+
+        def post(body):
+            requests.append(body)
+            return 200, {}, None
+
+        with tempfile.TemporaryDirectory() as directory:
+            serial = "工" * 40
+            worker = Uploader(directory, "1.4.0", post, serial=serial)
+            worker.record("box.gateway.stream_failed", "error")
+            file = worker.files()[0]
+            small = file.read_bytes()
+            large = json.dumps("a" * (worker.max_record_bytes - 2)).encode("ascii")
+            self.assertEqual(worker.max_record_bytes, len(large))
+            file.write_bytes(large + b"\n" + small)
+            file, rows, _ = worker.batch()
+            self.assertEqual(1, len(rows))
+            self.assertTrue(await worker.deliver(file, rows))
+            self.assertEqual(MAX_BODY, len(requests[0]))
+            self.assertEqual(serial, json.loads(requests[0])["serialNumber"])
+            self.assertEqual(1, len(worker.batch()[1]))
 
     async def test_lost_response_and_restart_keep_event_id_and_emit_one_recovery(self):
         requests = []
@@ -65,12 +122,12 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             }}, None
 
         with tempfile.TemporaryDirectory() as directory:
-            worker = Uploader(directory, "1.4.0", post)
+            worker = Uploader(directory, "1.4.0", post, serial=SERIAL)
             worker.receive({"eventName": "box.gateway.stream_failed", "prompt": "sensitive"})
             file, rows, _ = worker.batch()
             self.assertFalse(await worker.deliver(file, rows))
             self.assertEqual(1, len(rows))
-            worker = Uploader(directory, "1.4.0", post)
+            worker = Uploader(directory, "1.4.0", post, serial=SERIAL)
             file, rows, _ = worker.batch()
             self.assertTrue(await worker.deliver(file, rows))
             file, rows, _ = worker.batch()
@@ -85,7 +142,7 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             worker = Uploader(directory, "1.4.0", lambda _: (200, {
                 "policy": {"minimumSeverity": "off", "validForSeconds": 30, "pollAfterSeconds": 5},
-            }, None))
+            }, None), serial=SERIAL)
             worker.receive({"eventName": "box.gateway.stream_failed"})
             await worker.deliver(None, [])
             worker.receive({"eventName": "box.gateway.stream_failed"})
@@ -103,7 +160,7 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             return (400, {"eventIndex": 1}, None) if len(requests) == 1 else (200, {}, None)
 
         with tempfile.TemporaryDirectory() as directory:
-            worker = Uploader(directory, "1.4.0", post)
+            worker = Uploader(directory, "1.4.0", post, serial=SERIAL)
             for _ in range(3):
                 worker.receive({"eventName": "box.gateway.stream_failed"})
             file, rows, _ = worker.batch()
@@ -125,7 +182,7 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             return 200, {}, None
 
         with tempfile.TemporaryDirectory() as directory:
-            worker = Uploader(directory, "1.4.0", post)
+            worker = Uploader(directory, "1.4.0", post, serial=SERIAL)
             worker.receive({"eventName": "box.gateway.stream_failed"})
             upload = asyncio.create_task(worker.tick())
             try:
@@ -144,7 +201,7 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_oversized_head_is_counted_and_does_not_block_delivery(self):
         with tempfile.TemporaryDirectory() as directory:
             requests = []
-            worker = Uploader(directory, "1.4.0", lambda body: (requests.append(json.loads(body)) or 200, {}, None))
+            worker = Uploader(directory, "1.4.0", lambda body: (requests.append(json.loads(body)) or 200, {}, None), serial=SERIAL)
             worker.record("box.gateway.stream_failed", "error", {"oversized": "a" * MAX_BODY})
             self.assertFalse(worker.files())
             self.assertEqual(1, worker.status["dropped"])

@@ -1,4 +1,5 @@
 import base64
+from contextlib import ExitStack
 import hashlib
 from http.client import HTTPConnection
 import importlib.util
@@ -33,6 +34,66 @@ prepare_spec = importlib.util.spec_from_file_location(
 )
 prepare = importlib.util.module_from_spec(prepare_spec)
 prepare_spec.loader.exec_module(prepare)
+bootstrap_spec = importlib.util.spec_from_file_location(
+    "ota_bootstrap", Path(__file__).resolve().parents[2] / "scripts/board/bootstrap-ota.py",
+)
+bootstrap = importlib.util.module_from_spec(bootstrap_spec)
+bootstrap_spec.loader.exec_module(bootstrap)
+
+
+class DiagnosticsProvisioningTests(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.serial = root / "clawbox/serial-number"
+        self.config = root / "quantum-diagnostics/config.json"
+        self.token = root / "quantum-diagnostics/token"
+        for name, path in (("SERIAL_FILE", self.serial), ("CONFIG_FILE", self.config), ("TOKEN_FILE", self.token)):
+            stack.enter_context(patch.object(bootstrap, name, path))
+        self.args = SimpleNamespace(
+            box_serial="BOX-EXAMPLE-001", diagnostics_endpoint="https://example.test/api/v1/diagnostics/logs",
+            diagnostics_token_stdin=True,
+        )
+        self.secret = "test-diagnostics-credential"
+
+    def test_initial_provisioning_validates_then_writes_files(self):
+        provisioning = bootstrap.diagnostics_provisioning(self.args, io.StringIO(self.secret + "\n"))
+        self.assertFalse(self.serial.exists())
+        created = []
+        bootstrap.write_diagnostics(provisioning, created)
+        self.assertEqual(self.args.box_serial, self.serial.read_text(encoding="utf-8").strip())
+        self.assertEqual(self.secret, self.token.read_text(encoding="ascii").strip())
+        self.assertEqual({"endpoint": self.args.diagnostics_endpoint, "enabled": True},
+                         json.loads(self.config.read_text(encoding="utf-8")))
+        if sys.platform != "win32":
+            self.assertEqual(0o600, self.token.stat().st_mode & 0o777)
+
+    def test_redeploy_reuses_existing_provisioning(self):
+        provisioning = bootstrap.diagnostics_provisioning(self.args, io.StringIO(self.secret))
+        bootstrap.write_diagnostics(provisioning, [])
+        self.config.write_text(json.dumps({"enabled": False, "endpoint": self.args.diagnostics_endpoint}), encoding="utf-8")
+        args = SimpleNamespace(box_serial=None, diagnostics_endpoint=None, diagnostics_token_stdin=False)
+        before = {path: path.read_bytes() for path in provisioning}
+        installed_token_stat = SimpleNamespace(st_uid=0, st_mode=0o600)
+        with patch.object(bootstrap, "TOKEN_FILE", Mock(wraps=self.token, spec=Path)) as token:
+            token.__fspath__ = Mock(return_value=str(self.token))
+            token.stat.return_value = installed_token_stat
+            self.assertIsNone(bootstrap.diagnostics_provisioning(args, io.StringIO()))
+        self.assertEqual(before, {path: path.read_bytes() for path in provisioning})
+        with self.assertRaisesRegex(ValueError, "reused without new inputs"):
+            bootstrap.diagnostics_provisioning(self.args, io.StringIO(self.secret))
+
+    def test_rejects_incomplete_or_invalid_provisioning_without_writing(self):
+        for options, secret in (({"box_serial": None}, self.secret),
+                                ({"box_serial": "bad\nserial"}, self.secret),
+                                ({"diagnostics_endpoint": "http://example.test/api/v1/diagnostics/logs"}, self.secret),
+                                ({}, self.secret + "\nextra")):
+            args = SimpleNamespace(**(vars(self.args) | options))
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                bootstrap.diagnostics_provisioning(args, io.StringIO(secret))
+        self.assertFalse(self.serial.exists())
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.token.exists())
 
 
 RELEASE_FILES = {
@@ -307,6 +368,20 @@ class BoardTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     unpack(archive, Path(work))
 
+    def test_built_bundle_installs_both_diagnostics_modules(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            bundle = root / "box.tar.gz"
+            destination = root / "release"
+            destination.mkdir()
+            prepare.build_bundle(bundle)
+            with bundle.open("rb") as stream, patch("updater.sync_directory"):
+                unpack(stream, destination)
+            self.assertEqual(
+                {path.name for path in (destination / "diagnostics").iterdir()},
+                {"diagnostic_events.py", "diagnostics_uploader.py"},
+            )
+
     def test_health_failure_restores_previous_release(self):
         update = object.__new__(Updater)
         update.installed = Mock(return_value="1.1.0")
@@ -322,10 +397,35 @@ class BoardTests(unittest.TestCase):
         self.assertEqual([call.args for call in update.switch.call_args_list], [("1.2.0",), ("1.1.0",)])
         self.assertEqual(
             [(operation[0], operation.args[0]) for operation in operations.mock_calls if operation.args],
-            [("switch", "1.2.0"), ("systemctl", "start"), ("systemctl", "stop"),
-             ("switch", "1.1.0"), ("systemctl", "start")],
+            [("switch", "1.2.0"), ("systemctl", "restart"), ("systemctl", "start"),
+             ("systemctl", "stop"), ("systemctl", "stop"), ("switch", "1.1.0"),
+             ("systemctl", "restart"), ("systemctl", "start")],
+        )
+        self.assertEqual(
+            [call.args for call in operations.systemctl.call_args_list if "quantum-diagnostics.service" in call.args],
+            [("restart", "quantum-diagnostics.service"), ("stop", "quantum-diagnostics.service"),
+             ("restart", "quantum-diagnostics.service")],
         )
         update.record.assert_called_with("rolled_back", "1.2.0", "1.1.0")
+
+    def test_diagnostics_failure_does_not_roll_back_healthy_release(self):
+        update = object.__new__(Updater)
+        update.installed = Mock(return_value="1.1.0")
+        update.selected = Mock()
+        update.stage = Mock()
+        update.record = Mock()
+        update.switch = Mock()
+        update.check_health = Mock()
+        update.rollback = Mock()
+
+        def systemctl(action, *units):
+            if (action, *units) == ("restart", "quantum-diagnostics.service"):
+                raise subprocess.CalledProcessError(1, "systemctl")
+
+        with patch("updater.systemctl", side_effect=systemctl), patch("updater.stop_services"):
+            update.update("1.2.0")
+        update.rollback.assert_not_called()
+        update.record.assert_called_with("succeeded", "1.2.0", "1.1.0")
 
     def test_reboot_recovers_unconfirmed_activation(self):
         update = object.__new__(Updater)

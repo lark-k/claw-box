@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,10 +19,61 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "src/ClawBox.Board.Ota"
 sys.path.insert(0, str(SOURCE))
 from release import BOARD_ARTIFACT, MAX_MANIFEST, checkpoint_path, https_url, read_manifest, select_artifact, verify_artifact
-from updater import APP, CONFIG, STATE, SERVICES, Updater, board_compatible, systemctl, unpack, write_json
+from updater import APP, CONFIG, STATE, DIAGNOSTICS, SERVICES, Updater, board_compatible, diagnostics_service, systemctl, unpack, write_json
+sys.path.insert(0, str(ROOT / "src/Quantum.ModelGateway"))
+from diagnostic_events import CONFIG_FILE, SERIAL_FILE, TOKEN_FILE, TOKEN_FORMAT, diagnostics_endpoint, serial_number
 
 
-def install(args):
+def diagnostics_provisioning(args, stdin):
+    paths = (SERIAL_FILE, CONFIG_FILE, TOKEN_FILE)
+    for path in paths:
+        if path.parent.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("Unsafe diagnostics provisioning path")
+
+    supplied = (args.box_serial is not None, args.diagnostics_endpoint is not None, args.diagnostics_token_stdin)
+    if any(os.path.lexists(path) for path in paths):
+        if any(supplied) or not all(path.is_file() for path in paths):
+            raise ValueError("Existing diagnostics provisioning must be complete and reused without new inputs")
+        config = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or type(config.get("enabled")) is not bool:
+            raise ValueError("Invalid installed diagnostics configuration")
+        token_mode = TOKEN_FILE.stat()
+        if token_mode.st_uid != 0 or stat.S_IMODE(token_mode.st_mode) != 0o600:
+            raise ValueError("The installed diagnostics token must be owned by root with mode 0600")
+        serial_number(SERIAL_FILE.read_text(encoding="utf-8").removesuffix("\n"))
+        diagnostics_endpoint(config.get("endpoint"))
+        if not TOKEN_FORMAT.fullmatch(TOKEN_FILE.read_text(encoding="ascii").removesuffix("\n")):
+            raise ValueError("Invalid installed diagnostics token")
+        return None
+
+    if not all(supplied):
+        raise ValueError("Provide --box-serial, --diagnostics-endpoint and --diagnostics-token-stdin")
+    serial = serial_number(args.box_serial)
+    diagnostics_endpoint(args.diagnostics_endpoint)
+    token = stdin.read(516).removesuffix("\n")
+    if not TOKEN_FORMAT.fullmatch(token):
+        raise ValueError("Expected one diagnostics bearer token on standard input")
+    return {
+        SERIAL_FILE: serial + "\n",
+        CONFIG_FILE: json.dumps({"enabled": True, "endpoint": args.diagnostics_endpoint}) + "\n",
+        TOKEN_FILE: token + "\n",
+    }
+
+
+def write_diagnostics(provisioning, created):
+    for path, value in (provisioning or {}).items():
+        if not path.parent.exists():
+            path.parent.mkdir(mode=0o700)
+            created.append(path.parent)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created.append(path)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(value)
+            output.flush()
+            os.fsync(output.fileno())
+
+
+def install(args, provisioning):
     if os.geteuid() != 0:
         raise SystemExit("Run as the board administrator.")
     board_compatible()
@@ -53,6 +105,7 @@ def install(args):
         "quantum-model-gateway.service": ROOT / "src/Quantum.ModelGateway/quantum-model-gateway.service",
         "clawbox-ota.service": SOURCE / "clawbox-ota.service",
         "clawbox-ota-recover.service": SOURCE / "clawbox-ota-recover.service",
+        DIAGNOSTICS: SOURCE / DIAGNOSTICS,
     }
     reserved = [APP, STATE, CONFIG, network_state, gateway_state, avahi, *aliases,
                 *(units / unit for unit in unit_sources)]
@@ -77,6 +130,7 @@ def install(args):
             verify_artifact(source, verified, select_artifact(manifest, *BOARD_ARTIFACT))
             verified.seek(0)
             unpack(verified, target)
+        write_diagnostics(provisioning, created)
         (APP / "control").mkdir()
         for name in ("release.py", "updater.py", "service.py"):
             shutil.copyfile(SOURCE / name, APP / "control" / name)
@@ -108,12 +162,17 @@ def install(args):
         systemctl("reload-or-restart", "avahi-daemon.service")
         started = True
         systemctl("enable", "clawbox-ota-recover.service")
+        systemctl("enable", DIAGNOSTICS)
+        systemctl("start", DIAGNOSTICS)
+        systemctl("is-active", "--quiet", DIAGNOSTICS)
         systemctl("enable", "--now", *SERVICES, "clawbox-ota.service")
         Updater.check_health()
         systemctl("is-active", "--quiet", "clawbox-ota.service")
     except Exception:
         if started:
             systemctl("disable", "--now", "clawbox-ota.service", *SERVICES, "clawbox-ota-recover.service")
+            diagnostics_service("stop")
+            diagnostics_service("disable")
         for path in reversed(created):
             if not path.is_symlink() and path.is_dir():
                 shutil.rmtree(path)
@@ -130,4 +189,16 @@ if __name__ == "__main__":
     parser.add_argument("--channel", choices=("pilot", "stable"), required=True)
     for name in ("manifest", "bundle", "key", "gateway-config"):
         parser.add_argument("--" + name, required=True, type=Path)
-    install(parser.parse_args())
+    parser.add_argument("--box-serial")
+    parser.add_argument("--diagnostics-endpoint")
+    parser.add_argument("--diagnostics-token-stdin", action="store_true")
+    parser.add_argument("--check-diagnostics", action="store_true", help="Validate diagnostics inputs without writing files")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise SystemExit("Run as the board administrator.")
+    try:
+        provisioning = diagnostics_provisioning(args, sys.stdin)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Diagnostics provisioning failed: {error}") from None
+    if not args.check_diagnostics:
+        install(args, provisioning)

@@ -6,6 +6,8 @@ RK3568 盒子承担智能体规划与任务管理，远程 Qwen 模型生成工�
 
 本仓库实现**第六至八阶段：Windows 执行器、盒子工具连接和 Quantum Harness 桌面 APP**。支持目录创建/浏览、文件读写/搜索/复制/重命名、DOCX 读取、新建、原件文字替换和段落排版，以及代码项目的隔离构建测试；包含请求级审批、持久化任务记录、取消与审计。APP 提供聊天、文件选择、完整参数审批和执行记录，后台管理执行器与 SSH 加密连接。
 
+日志配置、上报流程和故障排查见[日志上报指南](docs/diagnostics/README.md)。
+
 ## 快速启动
 
 当前 Windows x64 测试安装包由 `scripts/release/Publish-HarnessNext.ps1` 构建，本地输出位于 `artifacts/releases/harness-next/`。安装包不会提交到 Git；在本地安装后从开始菜单启动 Quantum Harness。构建与连接盒子的说明见[新方案开发指南](docs/development/harness-next.md)。

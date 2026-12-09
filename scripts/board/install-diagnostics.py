@@ -8,6 +8,8 @@ import subprocess
 def main():
     if os.geteuid() != 0:
         raise SystemExit("Run as root")
+    if Path("/opt/clawbox-ota/control/service.py").is_file():
+        raise SystemExit("This box uses OTA. Follow the OTA redeployment and diagnostics provisioning guides.")
     source = Path(__file__).resolve().parents[2] / "src/Quantum.ModelGateway"
     library = Path("/usr/local/lib/quantum-diagnostics")
     systemd = Path("/etc/systemd/system")

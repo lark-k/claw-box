@@ -45,7 +45,7 @@ export function startDesktopDiagnostics() {
         if (kind !== 'selected' && kind !== 'fallback' && kind !== 'failure') return
         if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof operationId !== 'string') return
         worker?.record(names[kind as keyof typeof names], kind === 'failure' ? 'error' : kind === 'fallback' ? 'warning' : 'info',
-          {}, { operationId, pairingId: pairing && pairing.port === port ? pairing.id : undefined })
+          {}, { operationId, ...(pairing && pairing.port === port ? { pairingId: pairing.id } : {}) })
       } catch { /* Ignore malformed records. */ }
     })
   })

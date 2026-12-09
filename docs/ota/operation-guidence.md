@@ -10,6 +10,7 @@ The repository contains the publishing and update tools. A signed pilot on the i
 
 ## Contents
 
+- [Placeholders and example values](#placeholders-and-example-values)
 - [Phase 1: From source code to the OTA feed](#phase-1-from-source-code-to-the-ota-feed)
   - [Release attachments and update feed URLs](#release-attachments-and-update-feed-urls)
   - [1. Prepare for manual publishing](#1-prepare-for-manual-publishing)
@@ -36,6 +37,28 @@ At the start of each new PowerShell 7.4+ session, run these two lines. PowerShel
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 ```
+
+## Placeholders and example values
+
+Replace the entire `<placeholder>` with your value and keep the surrounding quotes in commands. The tokens, domains, and paths below illustrate the format. Use a public-key path appropriate for the machine running the command.
+
+| Placeholder | Example value |
+| --- | --- |
+| `<release-version>` | `1.5.0` |
+| `<pilot-or-stable>` | `pilot` |
+| `<ota-private-key-pem-path>` | `C:/secure/ota-private.pem` |
+| `<ota-public-key-pem-path>` | `C:/release/ota-public.pem` |
+| `<trusted-ota-public-key-pem-path>` | `/root/ota/ota-public.pem` or `C:/release/ota-public.pem` |
+| `<cnb-release-token>` | `example-cnb-release-token` |
+| `<pilot-manifest-path>` | `C:/release/ota/1.5.0/pilot-manifest.json` |
+| `<signed-manifest-path>` | `/root/ota/manifest.json` or `C:/release/ota/1.5.0/manifest.json` |
+| `<downloaded-windows-installer-path>` | `C:/Downloads/quantum-harness-1.5.0-win-x64-unsigned.exe` |
+| `<private-model-gateway-config-path>` | `/root/ota/model-gateway.json` |
+| `<factory-box-serial>` | `BOX-EXAMPLE-001` |
+| `<https-log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
+| `<box-specific-diagnostics-token>` | `example-box-token-7Jk3mR9q` |
+| `<redeployment-backup-directory>` | `/root/clawbox-pre-ota.A1b2C3` |
+| `<feed-config-backup-path>` | `/etc/clawbox-ota/feed.json.backup.A1b2C3` |
 
 ## Phase 1: From source code to the OTA feed
 
@@ -90,9 +113,9 @@ To create the signing key for the first time, run these commands in PowerShell o
 
 ```powershell
 # Choose where to write the new private PEM.
-$privateKeyPath = 'C:/secure/<ota-private-key>.pem'
+$privateKeyPath = '<ota-private-key-pem-path>'
 # Choose where to write the public PEM for device provisioning.
-$publicKeyPath = 'C:/secure/<ota-public-key>.pem'
+$publicKeyPath = '<ota-public-key-pem-path>'
 # Stop if the path already holds a key used by existing devices.
 if (Test-Path -LiteralPath $privateKeyPath) { throw 'A signing key already exists at this path' }
 # Generate the Ed25519 private key used to sign release manifests.
@@ -124,7 +147,7 @@ Run the commands below in PowerShell from the root of your local checkout. Repla
 
 ```powershell
 # Tell the publisher which private key to use for the manifest.
-$env:QUANTUM_OTA_SIGNING_KEY_PATH = 'C:/secure/<ota-private-key>.pem'
+$env:QUANTUM_OTA_SIGNING_KEY_PATH = '<ota-private-key-pem-path>'
 # When publishing manually, replace the placeholder with a CNB token that has release read/write access.
 $env:QUANTUM_CNB_RELEASE_TOKEN = '<cnb-release-token>'
 # Assign the three-part version shared by the Windows and box packages.
@@ -141,7 +164,7 @@ The script prints its output directory under `artifacts/releases/ota/`. If publi
 
 ```powershell
 # Resume with the original signed manifest and the Windows and RK3568 artifacts beside it. This skips building and packaging.
-./scripts/release/Invoke-OtaRelease.ps1 -Channel Pilot -Version $releaseVersion -ResumePilotManifest 'C:/<release-output>/pilot-manifest.json'
+./scripts/release/Invoke-OtaRelease.ps1 -Channel Pilot -Version $releaseVersion -ResumePilotManifest '<pilot-manifest-path>'
 ```
 
 ### 4. Qualify the pilot release
@@ -158,7 +181,7 @@ $channel = 'pilot'
 $feed = "https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
 # Record the independently obtained public key and expected release version.
 $verify = @{
-    key = 'C:/<trusted-path>/clawbox-release-key.pem'
+    key = '<trusted-ota-public-key-pem-path>'
     version = '<release-version>'
 }
 # Build the reusable argument list for feed and local installer verification.
@@ -176,13 +199,13 @@ feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/downloa
 # Set the release version supplied by the operator.
 release_version='<release-version>'
 # Point to the trusted public PEM obtained separately from the release.
-public_key='/path/to/clawbox-release-key.pem'
+public_key='<trusted-ota-public-key-pem-path>'
 # Verify the signed manifest and its public artifacts from the box.
 python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
   --key "$public_key" --version "$release_version"
 ```
 
-To verify a saved manifest and its public attachments, use `--manifest <path-to-manifest.json>` in place of `--feed`.
+To verify a saved manifest and its public attachments, use `--manifest <signed-manifest-path>` in place of `--feed`.
 
 #### 4.2 Test on physical devices
 
@@ -212,22 +235,28 @@ After the pilot passes on real hardware, run the following in your local PowerSh
    # Set the expected release to check against the manifest.
    release_version='<release-version>'
    # Point to the independently obtained public key to verify the manifest signature.
-   public_key='/path/to/clawbox-release-key.pem'
+   public_key='<trusted-ota-public-key-pem-path>'
+   # Set the download URL and filename for the versioned box bundle.
+   artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
+   bundle="ClawBox-$release_version-rk3568.tar.gz"
+   gateway_config='<private-model-gateway-config-path>'
+   # Set the factory serial number, HTTPS log upload endpoint, and raw token.
+   set +x
+   box_serial='<factory-box-serial>'
+   diagnostics_endpoint='<https-log-upload-endpoint>'
+   diagnostics_token='<box-specific-diagnostics-token>'
    ```
 
-2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux variables set in step 1. Use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts the application services and updater. The commands below check the three services individually and print three `active` lines when all are running.
+2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux variables set in step 1 and use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts the network service, model gateway, log uploader, and OTA updater.
 
-   ```sh
+   Before provisioning, register the box with the log receiver as `source=box` and `sourceId=<factory-box-serial>`, and assign a distinct token. Fill in the gateway configuration path, serial number, HTTPS endpoint, and raw box token in step 1. Run the block below in Bash in the same terminal. Provide the real token through a private provisioning script or system to keep it out of terminal history. Bootstrap writes the device identity, log upload configuration, and root-only token file. The checks should print four `active` lines. Confirm that the receiver accepted a log upload request for the serial number. [Log Upload API](../api/diagnostics-v1.md)
+
+   ```bash
    # Stop on an error so a failed download or check blocks provisioning.
    set -e
+   set +x
    # Create a temporary directory for the manifest and box bundle.
    board_stage=$(mktemp -d)
-   # Build the bundle filename for the chosen release.
-   bundle="ClawBox-$release_version-rk3568.tar.gz"
-   # Point to the public attachment directory for that exact version.
-   artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
-   # Point to the operator’s private model gateway configuration.
-   gateway_config='/path/to/private-model-gateway.json'
    # Save the update feed manifest locally over HTTPS so it can be verified before use.
    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
      --output "$board_stage/manifest.json" "$feed"
@@ -240,15 +269,18 @@ After the pilot passes on real hardware, run the following in your local PowerSh
      --bundle "$board_stage/$bundle"
    # Install the verified bundle as root and configure the feed, trust key, and gateway.
    # Save the update feed ID and manifest URL in /etc/clawbox-ota/feed.json on the box.
-   sudo python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
-     --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
-     --key "$public_key" --gateway-config "$gateway_config"
-   # Confirm that the applications and on-demand updater are running.
-   for unit in clawbox-network.service quantum-model-gateway.service clawbox-ota.service; do
+   printf '%s\n' "$diagnostics_token" |
+     sudo python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
+       --manifest "$board_stage/manifest.json" --bundle "$board_stage/$bundle" \
+       --key "$public_key" --gateway-config "$gateway_config" \
+       --box-serial="$box_serial" --diagnostics-endpoint="$diagnostics_endpoint" --diagnostics-token-stdin
+   unset diagnostics_token
+   # Check the network, gateway, log uploader, and OTA updater.
+   for unit in clawbox-network.service quantum-model-gateway.service quantum-diagnostics.service clawbox-ota.service; do
      systemctl is-active "$unit"
    done
    # Read recent service logs from this boot to check for startup errors.
-   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u clawbox-ota.service -b --no-pager -n 80
+   sudo journalctl -u clawbox-network.service -u quantum-model-gateway.service -u quantum-diagnostics.service -u clawbox-ota.service -b --no-pager -n 80
    ```
 
 3. **Install on Windows.**
@@ -258,11 +290,11 @@ After the pilot passes on real hardware, run the following in your local PowerSh
    **3.2 Verify the local installer (optional).** Before distributing the file, installing offline, or restoring an older release, release or operations staff can check the size and SHA-256 of the downloaded `.exe` against the signed manifest. Run the following from the repository root before starting the installer. Use `$feed` and `$verifyArgs` from [release verification](#41-verify-the-update-feed-manifest-and-public-attachments) with the update feed and version that match the installer.
 
    ```powershell
-   $installer = 'C:/<download-directory>/<versioned-installer-filename>.exe'
+   $installer = '<downloaded-windows-installer-path>'
    python -B scripts/release/verify-ota-release.py --feed $feed --installer $installer @verifyArgs
    ```
 
-   If the update feed has advanced to another version, replace `--feed $feed` with `--manifest '<path-to-the-signed-manifest-from-the-versioned-Release>'`. A successful check prints `Verified windows-x64/installer`.
+   If the update feed has advanced to another version, replace `--feed $feed` with `--manifest '<signed-manifest-path>'`. A successful check prints `Verified windows-x64/installer`.
 
    **3.3 Run the installer.** Double-click the `.exe` to install it.
 
@@ -274,20 +306,31 @@ After the pilot passes on real hardware, run the following in your local PowerSh
 
 Use the box's local console and a source checkout that matches the OTA release. Use this procedure when both application services are enabled and running, including when the box already has an older OTA updater in the layout installed by `bootstrap-ota.py`. Close Quantum Harness on all paired PCs and keep it closed until the redeploy is complete. Use this procedure to replace the updater itself. For routine application updates on an OTA-equipped box, use Phase 3.
 
-The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It creates fresh OTA and pairing state. Take a restorable disk image before starting. Use a clean image if the OS lacks the required drivers or dependencies. This combined procedure has yet to be tested on physical boxes.
+Redeployment preserves the OS, SSH host keys, NetworkManager Wi-Fi profiles, box identity, log upload settings, token, and queued logs. It recreates OTA and pairing state. Take a restorable disk image before starting. Use a clean image if the OS lacks the required drivers or dependencies. This procedure has yet to be tested on physical boxes.
 
-1. **Prepare and verify the signed release.** From a repository checkout outside the legacy application directories, enter an administrator Bash shell with `sudo bash`. Set `channel` to `pilot` or `stable` as directed by the release operator and fill in the corresponding version. To switch update feeds before deployment, rerun this preparation block. Keep the trusted public key outside the old application directories. The commands copy the existing gateway configuration to a private staging directory. Change `gateway_config` if operations staff supplied a replacement. If Tencent COS hosts the selected update feed's manifest, set `feed` to its public HTTPS URL and keep `artifact_base` pointed at the versioned CNB Release. Run the next two blocks in the same shell. Continue only after each succeeds.
+1. **Prepare and verify the signed release.** From a repository checkout outside the legacy application directories, enter an administrator Bash shell with `sudo bash`. Set `channel` to `pilot` or `stable` as directed by the release operator and fill in the corresponding version. To switch update feeds before deployment, rerun the preparation commands. Keep the trusted public key outside the old application directories. The commands copy the existing gateway configuration to a private staging directory. Change `gateway_config` if operations staff supplied a replacement. If Tencent COS hosts the selected update feed's manifest, set `feed` to its public HTTPS URL and keep `artifact_base` pointed at the versioned CNB Release. For a box being configured for log uploads for the first time, register its factory serial number with the receiver and set the serial number, endpoint, and raw token below. Run the Phase 2B command blocks in order in the same shell. Continue only after each succeeds.
+
+   On the box, set the parameters for step 2 in the same shell.
 
    ```bash
+   set +x
    # Choose the update feed and derive its signed manifest URL from the feed ID.
    channel='<pilot-or-stable>'
    feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    release_version='<release-version>'
-   public_key='/path/to/clawbox-release-key.pem'
-   gateway_config='/var/lib/quantum-harness/model-gateway.json'
+   public_key='<trusted-ota-public-key-pem-path>'
    # Derive the versioned bundle filename and download URL.
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
+   gateway_config='/var/lib/quantum-harness/model-gateway.json'
+   # Set the factory serial number, HTTPS log upload endpoint, and raw token for first-time provisioning.
+   # A box already configured for log uploads keeps its saved values.
+   box_serial='<factory-box-serial>'
+   diagnostics_endpoint='<https-log-upload-endpoint>'
+   diagnostics_token='<box-specific-diagnostics-token>'
+   ```
+
+   ```bash
    # Create a private staging directory for the downloaded files.
    stage=$(mktemp -d /root/clawbox-ota-stage.XXXXXX)
    (
@@ -321,10 +364,13 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
 
 2. **Back up the current installation and run OTA bootstrap.** The commands check the installation layout and, on a box with OTA, check that the updater has finished its work. If a check fails before a backup path is printed, resolve the reported issue before continuing. Save the printed path. If a later command fails, use the rollback block below. The commands preserve administrator SSH keys and remove ClawBox pairing entries so PCs can pair again.
 
+   For first-time log upload provisioning, this step uses the variables from step 1 and validates them before stopping services. If log uploads are enabled, confirm after redeployment that the receiver accepted a log upload request for the serial number.
+
    ```bash
    (
      set -e
      umask 077
+     set +x
      cmp -s -- "$stage/verified-feed" <(printf '%s\n' "$channel" "$feed") ||
        { printf '%s\n' 'Rerun the Stage 2B preparation block first.' >&2; exit 1; }
      app_units=(clawbox-network.service quantum-model-gateway.service)
@@ -343,6 +389,34 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
        fi
      done
      units=("${app_units[@]}")
+     diagnostics_unit=quantum-diagnostics.service
+     diagnostics_path="/etc/systemd/system/$diagnostics_unit"
+     diagnostics_paths=("$diagnostics_path")
+     bootstrap=(/usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed"
+       --manifest "$stage/manifest.json" --bundle "$stage/$bundle"
+       --key "$public_key" --gateway-config "$stage/model-gateway.json")
+     diagnostics_args=()
+     if [ ! -e /etc/clawbox/serial-number ] && [ ! -e /etc/quantum-diagnostics/config.json ] &&
+        [ ! -e /etc/quantum-diagnostics/token ]; then
+       diagnostics_args=(--box-serial="$box_serial" --diagnostics-endpoint="$diagnostics_endpoint" --diagnostics-token-stdin)
+     fi
+     run_bootstrap() {
+       if [ "${#diagnostics_args[@]}" -gt 0 ]; then
+         printf '%s\n' "$diagnostics_token" | "${bootstrap[@]}" "${diagnostics_args[@]}" "$@"
+       else
+         "${bootstrap[@]}" "$@"
+       fi
+     }
+     run_bootstrap --check-diagnostics
+     if [ -e "$diagnostics_path" ] || [ -L "$diagnostics_path" ]; then
+       units+=("$diagnostics_unit")
+     fi
+     for unit in "${app_units[@]}"; do
+       dropin="/etc/systemd/system/$unit.d/diagnostics.conf"
+       if cmp -s -- "$dropin" <(printf '%s\n' '[Service]' 'Environment=PYTHONPATH=/usr/local/lib/quantum-diagnostics'); then
+         diagnostics_paths+=("$dropin")
+       fi
+     done
      check_ota_idle() {
        /usr/bin/python3 -B -c '
    import json
@@ -386,7 +460,7 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
        /var/lib/clawbox-network /var/lib/quantum-harness \
        /etc/systemd/system/clawbox-network.service \
        /etc/systemd/system/quantum-model-gateway.service \
-       /etc/avahi/services/clawbox.service "${ota_paths[@]}" > "$backup/paths"
+       /etc/avahi/services/clawbox.service "${ota_paths[@]}" "${diagnostics_paths[@]}" > "$backup/paths"
      for unit in "${units[@]}"; do
        test "$(systemctl show -p FragmentPath --value "$unit")" = "/etc/systemd/system/$unit"
        enabled=$(systemctl show -p UnitFileState --value "$unit")
@@ -404,6 +478,9 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
        check_ota_idle
      fi
      systemctl stop "${app_units[@]}"
+     if [ -e "$diagnostics_path" ] || [ -L "$diagnostics_path" ]; then
+       systemctl stop "$diagnostics_unit"
+     fi
      if [ "$ota_count" -ne 0 ]; then
        systemctl stop "${ota_units[1]}"
      fi
@@ -428,16 +505,15 @@ The redeploy keeps the OS, SSH host keys, and NetworkManager Wi-Fi profiles. It 
      fi
 
      touch "$backup/bootstrap-started"
-     /usr/bin/python3 -B scripts/board/bootstrap-ota.py --channel "$channel" --feed "$feed" \
-       --manifest "$stage/manifest.json" --bundle "$stage/$bundle" \
-       --key "$public_key" --gateway-config "$stage/model-gateway.json"
+     run_bootstrap
      test "$(readlink /opt/clawbox-ota/current)" = "releases/$release_version"
-     for unit in "${app_units[@]}" "${ota_units[@]}"; do
+     for unit in "${app_units[@]}" "$diagnostics_unit" "${ota_units[@]}"; do
        systemctl is-active "$unit"
      done
      systemctl is-enabled clawbox-ota-recover.service
+     systemctl is-enabled quantum-diagnostics.service
      journalctl -u clawbox-network.service -u quantum-model-gateway.service \
-       -u clawbox-ota.service -u clawbox-ota-recover.service -b --no-pager -n 100
+       -u quantum-diagnostics.service -u clawbox-ota.service -u clawbox-ota-recover.service -b --no-pager -n 100
    )
    ```
 
@@ -451,11 +527,11 @@ Run on the box's local console in administrator Bash. Set `backup` to the exact 
 (
   set -e
   umask 077
-  backup='/root/clawbox-pre-ota.REPLACE_ME'
+  backup='<redeployment-backup-directory>'
   test -s "$backup/paths"
   test -s "$backup/units"
   if [ -f "$backup/bootstrap-started" ]; then
-    for unit in clawbox-ota.service clawbox-network.service quantum-model-gateway.service clawbox-ota-recover.service; do
+    for unit in clawbox-ota.service clawbox-network.service quantum-model-gateway.service quantum-diagnostics.service clawbox-ota-recover.service; do
       if [ -f "/etc/systemd/system/$unit" ]; then
         systemctl disable --now "$unit"
       fi
@@ -623,7 +699,7 @@ To restore the previous feed, wait for any OTA update to finish, then replace th
 ```bash
 (
   set -e
-  backup='/etc/clawbox-ota/feed.json.backup.REPLACE_ME'
+  backup='<feed-config-backup-path>'
   test -f "$backup"
   mv -T -- "$backup" /etc/clawbox-ota/feed.json
   systemctl restart clawbox-ota.service

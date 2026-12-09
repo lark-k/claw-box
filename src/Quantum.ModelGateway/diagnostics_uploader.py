@@ -11,16 +11,17 @@ import random
 import re
 import socket
 import time
-from urllib.parse import urlsplit
 import uuid
 
-from diagnostic_events import EVENTS, SOCKET, identifier
+from diagnostic_events import (
+    CONFIG_FILE, EVENTS, RELEASE_ID, SERIAL_FILE, SOCKET, TOKEN_FORMAT, VERSION,
+    diagnostics_endpoint, identifier, serial_number,
+)
 
 LEVELS = ("trace", "debug", "info", "warning", "error", "critical", "off")
 SEGMENT = 5 * 1024 * 1024
 MAX_BODY = 256 * 1024
-ENVELOPE_BYTES = len(b'{"events":[]}')
-MAX_RECORD_BYTES = MAX_BODY - ENVELOPE_BYTES
+BATCH_END = b"]}"
 WEEK = 7 * 86400
 SEGMENT_NAME = re.compile(r"\d{16}-[0-9a-f-]{36}\.jsonl")
 
@@ -52,12 +53,16 @@ def retry_after(value):
 
 
 class Uploader:
-    def __init__(self, directory, version, post, executor=None):
+    def __init__(self, directory, version, post, executor=None, *, serial):
         self.dir = Path(directory)
         self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.post = post
         self.executor = executor
         self.version = version
+        identity = json.dumps({"serialNumber": serial_number(serial)}, separators=(",", ":")).encode("ascii")
+        self.batch_start = identity[:-1] + b',"events":['
+        self.envelope_bytes = len(self.batch_start) + len(BATCH_END)
+        self.max_record_bytes = MAX_BODY - self.envelope_bytes
         self.active = None
         self.cursor = read_json(self.dir / "checkpoint.json", {})
         self.status = read_json(self.dir / "status.json", {"dropped": 0})
@@ -82,11 +87,11 @@ class Uploader:
     def level(self):
         return self.policy if time.monotonic() < self.expiry else 3
 
-    def record(self, name, severity, attrs=None, **ids):
+    def record(self, name, severity, attrs=None, *, event_version=None, **ids):
         if LEVELS.index(severity) < self.level():
             return
         event = {
-            "eventId": str(uuid.uuid4()), "version": self.version, "eventName": name, "severity": severity,
+            "eventId": str(uuid.uuid4()), "version": event_version or self.version, "eventName": name, "severity": severity,
             "occurredAt": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "component": ".".join(name.split(".")[:2]) if name.startswith("box.") else "box.diagnostics",
             "attributes": attrs or {},
@@ -95,7 +100,7 @@ class Uploader:
             if value := identifier(ids.get(key)):
                 event[key] = value
         line = json.dumps(event, separators=(",", ":")).encode() + b"\n"
-        if len(line) - 1 > MAX_RECORD_BYTES:
+        if len(line) - 1 > self.max_record_bytes:
             self.drop(1)
             return
         if self.active is None or self.active.stat().st_size + len(line) > SEGMENT:
@@ -115,7 +120,9 @@ class Uploader:
             dropped = value.get("transportDropped")
             if type(dropped) is int and 0 < dropped <= 2**53 - 1:
                 self.drop(dropped)
-            self.record(name, EVENTS[name], pairingId=value.get("pairingId"), operationId=value.get("operationId"))
+            version = value.get("version")
+            self.record(name, EVENTS[name], event_version=version if isinstance(version, str) and RELEASE_ID.fullmatch(version) else None,
+                        pairingId=value.get("pairingId"), operationId=value.get("operationId"))
 
     def persist(self, force=False):
         now = time.monotonic()
@@ -148,14 +155,14 @@ class Uploader:
 
     def batch(self):
         for file in self.files():
-            size, rows = ENVELOPE_BYTES, []
+            size, rows = self.envelope_bytes, []
             with file.open("rb") as source:
                 source.seek(self.position(file))
                 while line := source.readline():
                     if not line.endswith(b"\n"):
                         break
                     length = len(line) - 1
-                    if not rows and length > MAX_RECORD_BYTES:
+                    if not rows and length > self.max_record_bytes:
                         self.acknowledge(file, source.tell(), remove_consumed=False)
                         self.drop(1)
                         continue
@@ -200,7 +207,7 @@ class Uploader:
         if self.blocked or (rows and (self.level() == 6 or not file.exists())):
             return False
         try:
-            body = b'{"events":[' + b",".join(row[0] for row in rows) + b"]}"
+            body = self.batch_start + b",".join(row[0] for row in rows) + BATCH_END
             status, payload, after = await asyncio.get_running_loop().run_in_executor(self.executor, self.post, body)
         except (OSError, http.client.HTTPException):
             self.failure("network")
@@ -277,7 +284,12 @@ def https_post(endpoint, token):
 
 async def main():
     os.umask(0o077)
-    config_path = Path("/etc/quantum-diagnostics/config.json")
+    serial = serial_number(SERIAL_FILE.read_text(encoding="utf-8").removesuffix("\n"))
+    credentials = os.getenv("CREDENTIALS_DIRECTORY")
+    token_path = Path(credentials) / "diagnostics-token" if credentials else None
+    token = token_path.read_text(encoding="ascii").removesuffix("\n") if token_path else ""
+    if not TOKEN_FORMAT.fullmatch(token):
+        raise ValueError("Invalid diagnostics service credential")
     directory = Path("/var/lib/quantum-diagnostics/spool")
     signature = None
     worker = None
@@ -287,12 +299,12 @@ async def main():
     with ThreadPoolExecutor(max_workers=1) as executor, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
         server.bind(SOCKET)
         server.setblocking(False)
+        if address := os.getenv("NOTIFY_SOCKET"):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+                notify.sendto(b"READY=1", "\0" + address[1:] if address.startswith("@") else address)
         while True:
-            config = read_json(config_path, {})
-            credentials = os.getenv("CREDENTIALS_DIRECTORY")
-            token_path = Path(credentials) / "diagnostics-token" if credentials else None
+            config = read_json(CONFIG_FILE, {})
             try:
-                token = token_path.read_text(encoding="ascii").strip() if token_path else ""
                 if config != signature:
                     if upload is not None:
                         upload.cancel()
@@ -305,12 +317,11 @@ async def main():
                             for path in directory.iterdir():
                                 if path.is_file():
                                     path.unlink()
-                    elif (config.get("enabled") is True and isinstance(config.get("serialNumber"), str)
-                          and config["serialNumber"].strip() and re.fullmatch(r"[A-Za-z0-9._~+/-]{16,512}={0,2}", token)):
-                        url = urlsplit(config.get("endpoint", ""))
-                        if (url.scheme == "https" and url.hostname and not url.username and not url.password
-                                and not url.query and not url.fragment and url.path == "/api/v1/diagnostics/logs"):
-                            worker = Uploader(directory, config["version"], https_post(url, token), executor)
+                    elif config.get("enabled") is True:
+                        url = diagnostics_endpoint(config.get("endpoint"))
+                        # Standalone installations can still use their legacy version configuration.
+                        release = VERSION or config["version"]
+                        worker = Uploader(directory, release, https_post(url, token), executor, serial=serial)
                 try:
                     data = await asyncio.wait_for(loop.sock_recv(server, 1025), timeout=.25)
                 except TimeoutError:
