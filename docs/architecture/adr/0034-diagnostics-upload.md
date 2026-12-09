@@ -10,4 +10,4 @@ The box collector owns the spool and checkpoint independently of the HTTPS worke
 
 Pairing and operation UUIDs correlate events across installations. The gateway strips the operation header at the box boundary. Diagnostics producers emit fixed event names and typed metadata without request contents.
 
-See [Diagnostics API v1](../../api/diagnostics-v1.md).
+See [log upload guide](../../diagnostic_logs/README.md).

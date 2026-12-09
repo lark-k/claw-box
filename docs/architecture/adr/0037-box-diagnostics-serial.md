@@ -4,4 +4,4 @@ Board provisioning accepts the factory serial, receiver endpoint, and a per-box 
 
 Each box request carries the reported serial once. The diagnostics receiver derives the authenticated source identity from the credential and stores the reported serial with each accepted event for audit. A difference between the two serial values does not block ingestion. The authenticated identity determines deduplication. Desktop requests retain their existing schema and use no reported serial.
 
-See [Diagnostics API v1](../../api/diagnostics-v1.md).
+See [log upload guide](../../diagnostic_logs/README.md).

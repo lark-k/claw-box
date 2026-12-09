@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-Quantum Harness and ClawBox send structured logs for box connections, model requests, and updates. The Windows desktop app collects events from its box companion. The box collects events from its network and model gateway services. Both clients send logs to a separately deployed HTTP or HTTPS receiver. The [Log Upload API v1 contract](../api/diagnostics-v1.md) defines the request, response, and storage formats.
+Quantum Harness and ClawBox send structured logs for box connections, model requests, and updates. The Windows desktop app collects events from its box companion. The box collects events from its network and model gateway services. Both clients send logs to a separately deployed HTTP or HTTPS receiver. The standalone `diagnostic-log-service` project defines the public upload API in `docs/AI盒子日志服务API文档_v1.md`. The box credential exchange is covered in the [box credential API](../api/box-log-credentials-v1.md).
 
 ## How it works
 
@@ -18,7 +18,7 @@ Pair Quantum Harness with a provisioned box. The desktop fetches the token, rece
 
 The first paired box receives the initial queue. Later events stay with the box selected when they were captured. The desktop rotates 5 MiB files, dropping the oldest queued records after 7 days or when the aggregate queue exceeds 20 MiB. Preserve the Windows application data directory across upgrades to keep its installation UUID, cached credentials, and queues.
 
-Deploy the compatible receiver first, then update the box and Windows. Keep any existing desktop token bindings during rollout so older Windows versions can upload and upgraded desktops can drain their legacy queues.
+Deploy the compatible receiver first, then update the box and Windows. If migrating from a receiver with legacy desktop token bindings, drain those queues against the previous receiver before retiring it.
 
 ## Box setup
 
