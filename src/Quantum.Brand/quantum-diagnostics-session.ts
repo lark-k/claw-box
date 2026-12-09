@@ -6,7 +6,7 @@ import { desktopQueueAge, desktopQueueBytes, QuantumDiagnostics, type BoxUploadC
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const boxKey = /^[a-f0-9]{64}$/
 const tokenFormat = /^[A-Za-z0-9._~+/-]{16,512}={0,2}$/
-type Connection = { port: number; key: string; gatewayToken: string; id?: string }
+type Connection = { port: number; key: string; gatewayToken: string; id: string | undefined }
 type Selection = { first?: string; last?: string }
 type StoredDestination = { endpoint: string; token: string; serialNumber?: string }
 type Secrets = { encrypt: (token: string) => string; decrypt: (token: string) => string }
@@ -46,8 +46,8 @@ export class DesktopDiagnosticsSession {
   private readonly spool: string
   private readonly cache: string
   private selection: Selection = {}
-  private connection?: Connection
-  private request?: Connection
+  private connection: Connection | undefined
+  private request: Connection | undefined
   private retryAt = 0
   private failures = 0
   private installationId?: string

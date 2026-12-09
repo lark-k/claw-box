@@ -244,7 +244,7 @@ export class QuantumBoxRouter {
   }
 
   private observeExplicit(signal: AbortSignal | undefined) {
-    let active: { id: string; signal?: AbortSignal | null } | undefined
+    let active: { id: string; signal: AbortSignal | null | undefined } | undefined
     const observedFetch: typeof fetch = async (input, init) => {
       const original = input instanceof Request ? input : undefined
       const url = original?.url ?? String(input)
