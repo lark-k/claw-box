@@ -39,11 +39,14 @@ test('pairing adopts the initial queue and the cached box credential works after
   const path = await mkdtemp(join(tmpdir(), 'quantum-desktop-pairing-'))
   t.after(() => rm(path, { recursive: true, force: true }))
   const requests = []
-  const sender = async (_url, options) => {
+  const httpEndpoint = 'http://diagnostics.example:9003/api/v1/diagnostics/logs'
+  const sender = async (url, options) => {
+    assert.equal(url, httpEndpoint)
     requests.push({ ...JSON.parse(options.body), token: options.headers.Authorization })
     return warningPolicy()
   }
-  let session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture, async () => boxCredential('A'), sender)
+  let session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture,
+    async () => ({ ...boxCredential('A'), endpoint: httpEndpoint }), sender)
   try {
     session.refresh()
     session.current().record('desktop.update.failed', 'error')

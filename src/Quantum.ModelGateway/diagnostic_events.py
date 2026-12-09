@@ -28,11 +28,11 @@ def serial_number(value):
 
 def diagnostics_endpoint(value):
     if not isinstance(value, str) or any(character.isspace() or ord(character) < 32 for character in value):
-        raise ValueError("Expected a diagnostics HTTPS endpoint")
+        raise ValueError("Expected a diagnostics HTTP or HTTPS endpoint")
     url = urlsplit(value)
-    if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+    if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.password is not None
             or "?" in value or "#" in value or url.path != "/api/v1/diagnostics/logs" or url.port == 0):
-        raise ValueError("Expected an HTTPS endpoint at /api/v1/diagnostics/logs")
+        raise ValueError("Expected an HTTP or HTTPS endpoint at /api/v1/diagnostics/logs")
     return url
 
 

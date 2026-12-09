@@ -121,7 +121,7 @@ class Tests(unittest.TestCase):
             self.relay.config['clientTokensFile'] = str(clients)
             self.relay.release = '1.2.0'
             config, serial, token = (root / name for name in ('config.json', 'serial-number', 'token'))
-            endpoint = 'https://logs.example.invalid/api/v1/diagnostics/logs'
+            endpoint = 'http://logs.example.invalid:9003/api/v1/diagnostics/logs'
             config.write_text(json.dumps({'enabled': True, 'endpoint': endpoint}))
             serial.write_text('BOX-FIXTURE-001\n')
             token.write_text('box-upload-fixture-token')

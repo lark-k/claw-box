@@ -55,7 +55,7 @@ Replace the entire `<placeholder>` with your value and keep the surrounding quot
 | `<downloaded-windows-installer-path>` | `C:/Downloads/quantum-harness-1.5.0-win-x64-unsigned.exe` |
 | `<private-model-gateway-config-path>` | `/root/ota/model-gateway.json` |
 | `<factory-box-serial>` | `BOX-EXAMPLE-001` |
-| `<https-log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
+| `<log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
 | `<box-specific-diagnostics-token>` | `example-box-token-7Jk3mR9q` |
 | `<redeployment-backup-directory>` | `/root/clawbox-pre-ota.A1b2C3` |
 | `<feed-config-backup-path>` | `/etc/clawbox-ota/feed.json.backup.A1b2C3` |
@@ -240,16 +240,16 @@ After the pilot passes on real hardware, run the following in your local PowerSh
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    gateway_config='<private-model-gateway-config-path>'
-   # Set the factory serial number, HTTPS log upload endpoint, and raw token.
+   # Set the factory serial number, HTTP or HTTPS log upload endpoint, and raw token.
    set +x
    box_serial='<factory-box-serial>'
-   diagnostics_endpoint='<https-log-upload-endpoint>'
+   diagnostics_endpoint='<log-upload-endpoint>'
    diagnostics_token='<box-specific-diagnostics-token>'
    ```
 
 2. **Provision the box once.** Start with a clean supported RK3568 image and a correct clock. The image needs the RK3568 drivers, Python with D-Bus, GLib and cryptography, OpenSSH with loopback forwarding, NetworkManager, BlueZ, and Avahi. From the box’s source checkout, reuse the Linux variables set in step 1 and use the private gateway configuration prepared by the operator. The bootstrap verifies the downloaded bundle against the signed manifest and starts the network service, model gateway, log uploader, and OTA updater.
 
-   Before provisioning, register the box with the log receiver as `source=box` and `sourceId=<factory-box-serial>`, and assign a distinct token. Fill in the gateway configuration path, serial number, HTTPS endpoint, and raw box token in step 1. Run the block below in Bash in the same terminal. Provide the real token through a private provisioning script or system to keep it out of terminal history. Bootstrap writes the device identity, log upload configuration, and root-only token file. The checks should print four `active` lines. Confirm that the receiver accepted a log upload request for the serial number. [Log Upload API](../api/diagnostics-v1.md)
+   Before provisioning, register the box with the log receiver as `source=box` and `sourceId=<factory-box-serial>`, and assign a distinct token. Fill in the gateway configuration path, serial number, log upload endpoint, and raw box token in step 1. Run the block below in Bash in the same terminal. Provide the real token through a private provisioning script or system to keep it out of terminal history. Bootstrap writes the device identity, log upload configuration, and root-only token file. The checks should print four `active` lines. Confirm that the receiver accepted a log upload request for the serial number. [Log Upload API](../api/diagnostics-v1.md)
 
    ```bash
    # Stop on an error so a failed download or check blocks provisioning.
@@ -325,10 +325,10 @@ Redeployment preserves the OS, SSH host keys, NetworkManager Wi-Fi profiles, box
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
    gateway_config='/var/lib/quantum-harness/model-gateway.json'
-   # Set the factory serial number, HTTPS log upload endpoint, and raw token for first-time provisioning.
+   # Set the factory serial number, HTTP or HTTPS log upload endpoint, and raw token for first-time provisioning.
    # A box already configured for log uploads keeps its saved values.
    box_serial='<factory-box-serial>'
-   diagnostics_endpoint='<https-log-upload-endpoint>'
+   diagnostics_endpoint='<log-upload-endpoint>'
    diagnostics_token='<box-specific-diagnostics-token>'
    ```
 

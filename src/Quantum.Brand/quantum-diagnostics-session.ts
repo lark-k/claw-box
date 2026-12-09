@@ -21,10 +21,10 @@ function save(path: string, value: unknown) {
 }
 
 function uploadEndpoint(value: unknown) {
-  if (typeof value !== 'string' || /\s/.test(value)) return undefined
+  if (typeof value !== 'string' || /[\s?#]/.test(value)) return undefined
   try {
     const url = new URL(value)
-    if (url.protocol === 'https:' && !url.username && !url.password && !url.hash && !url.search
+    if ((url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password && url.port !== '0'
       && url.pathname === '/api/v1/diagnostics/logs') return url.href
   } catch { /* A box may be waiting for provisioning. */ }
   return undefined

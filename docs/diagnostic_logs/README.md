@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-Quantum Harness and ClawBox send structured logs for box connections, model requests, and updates. The Windows desktop app collects events from its box companion. The box collects events from its network and model gateway services. Both clients send logs to a separately deployed HTTPS receiver. The [Log Upload API v1 contract](../api/diagnostics-v1.md) defines the request, response, and storage formats.
+Quantum Harness and ClawBox send structured logs for box connections, model requests, and updates. The Windows desktop app collects events from its box companion. The box collects events from its network and model gateway services. Both clients send logs to a separately deployed HTTP or HTTPS receiver. The [Log Upload API v1 contract](../api/diagnostics-v1.md) defines the request, response, and storage formats.
 
 ## How it works
 
@@ -14,7 +14,7 @@ Each box has its own log upload token. The box and its paired desktops include `
 
 ## Windows desktop setup
 
-Pair Quantum Harness with a provisioned box. The desktop fetches the token, HTTPS receiver URL, and serial through the authenticated connection, caches the credentials with Windows secure storage, and uploads directly. A valid cache works while the box is offline. If credentials are missing or rejected, the desktop queues logs locally and retries fetching credentials when that box is reachable.
+Pair Quantum Harness with a provisioned box. The desktop fetches the token, receiver URL, and serial through the authenticated connection, caches the credentials with Windows secure storage, and uploads directly. A valid cache works while the box is offline. If credentials are missing or rejected, the desktop queues logs locally and retries fetching credentials when that box is reachable.
 
 The first paired box receives the initial queue. Later events stay with the box selected when they were captured. The desktop rotates 5 MiB files, dropping the oldest queued records after 7 days or when the aggregate queue exceeds 20 MiB. Preserve the Windows application data directory across upgrades to keep its installation UUID, cached credentials, and queues.
 
@@ -27,7 +27,7 @@ Register the factory serial number as a `box` source at the receiver and assign 
 | Guide variable | Bootstrap argument | Example |
 | --- | --- | --- |
 | `box_serial` | `--box-serial <factory-box-serial>` | `BOX-EXAMPLE-001` |
-| `diagnostics_endpoint` | `--diagnostics-endpoint <https-log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
+| `diagnostics_endpoint` | `--diagnostics-endpoint <log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
 | `diagnostics_token` | `--diagnostics-token-stdin` reads the raw token from standard input | `example-box-token-7Jk3mR9q` |
 
 Replace the samples with your deployment values. The OTA guide shows the full command, including `--channel`, `--feed`, `--manifest`, `--bundle`, `--key`, and `--gateway-config`. Stage 2B uses `--check-diagnostics` to validate inputs or saved settings before stopping services. It reuses complete existing provisioning.

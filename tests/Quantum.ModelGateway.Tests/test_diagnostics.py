@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/Quantum.ModelGateway"))
 import diagnostic_events
-from diagnostics_uploader import MAX_BODY, Uploader, https_post
+from diagnostics_uploader import MAX_BODY, Uploader, post_to_receiver
 
 
 SERIAL = "BOX-EXAMPLE-001"
@@ -64,22 +64,27 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             def log_message(self, *_args):
                 pass
 
-        with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server, tempfile.TemporaryDirectory() as directory:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                endpoint = urlsplit(f"https://127.0.0.1:{server.server_port}/api/v1/diagnostics/logs")
-                worker = Uploader(directory, "1.4.0", https_post(endpoint, "box-fixture"), serial=SERIAL)
-                worker.receive({"eventName": "box.gateway.stream_failed"})
-                file, rows, _ = worker.batch()
-                with patch("diagnostics_uploader.http.client.HTTPSConnection", http.client.HTTPConnection):
-                    self.assertTrue(await worker.deliver(file, rows))
-                    self.assertTrue(await worker.deliver(None, []))
-                self.assertEqual("box.gateway.stream_failed", received[0]["events"][0]["eventName"])
-                self.assertEqual(SERIAL, received[0]["serialNumber"])
-                self.assertEqual({"serialNumber": SERIAL, "events": []}, received[1])
-                self.assertEqual(6, worker.level())
-                self.assertEqual([], worker.batch()[1])
+                for scheme in ("http", "https"):
+                    with self.subTest(scheme=scheme), tempfile.TemporaryDirectory() as directory:
+                        received.clear()
+                        endpoint = urlsplit(f"{scheme}://127.0.0.1:{server.server_port}/api/v1/diagnostics/logs")
+                        with patch("diagnostics_uploader.http.client.HTTPSConnection",
+                                   wraps=http.client.HTTPConnection) as tls_connection:
+                            worker = Uploader(directory, "1.4.0", post_to_receiver(endpoint, "box-fixture"), serial=SERIAL)
+                            worker.receive({"eventName": "box.gateway.stream_failed"})
+                            file, rows, _ = worker.batch()
+                            self.assertTrue(await worker.deliver(file, rows))
+                            self.assertTrue(await worker.deliver(None, []))
+                        self.assertEqual(2 if scheme == "https" else 0, tls_connection.call_count)
+                        self.assertEqual("box.gateway.stream_failed", received[0]["events"][0]["eventName"])
+                        self.assertEqual(SERIAL, received[0]["serialNumber"])
+                        self.assertEqual({"serialNumber": SERIAL, "events": []}, received[1])
+                        self.assertEqual(6, worker.level())
+                        self.assertEqual([], worker.batch()[1])
             finally:
                 server.shutdown()
                 thread.join()

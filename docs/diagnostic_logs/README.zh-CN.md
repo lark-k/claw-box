@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-Quantum Harness 和 ClawBox 上报结构化日志，用于排查盒子连接、模型请求和更新问题。Windows 桌面应用收集盒子伴随进程的事件，盒子收集网络服务和模型网关的事件。两端都向独立部署的 HTTPS 接收服务发送日志。[日志上报 API v1 契约](../api/diagnostics-v1.md)定义了请求、响应和存储格式。
+Quantum Harness 和 ClawBox 上报结构化日志，用于排查盒子连接、模型请求和更新问题。Windows 桌面应用收集盒子伴随进程的事件，盒子收集网络服务和模型网关的事件。两端都向独立部署的 HTTP 或 HTTPS 接收服务发送日志。[日志上报 API v1 契约](../api/diagnostics-v1.md)定义了请求、响应和存储格式。
 
 ## 工作原理
 
@@ -14,7 +14,7 @@ Quantum Harness 和 ClawBox 上报结构化日志，用于排查盒子连接、�
 
 ## 配置 Windows 桌面端
 
-将 Quantum Harness 与已初始化的盒子配对。桌面端通过已认证的连接获取令牌、HTTPS 接收地址和序列号，使用 Windows 安全存储缓存凭据，并直接向接收服务上报。盒子离线时，有效的缓存仍可使用。缺少凭据或接收服务拒绝令牌时，桌面端将日志留在本地，在该盒子可连接时重新获取凭据。
+将 Quantum Harness 与已初始化的盒子配对。桌面端通过已认证的连接获取令牌、接收地址和序列号，使用 Windows 安全存储缓存凭据，并直接向接收服务上报。盒子离线时，有效的缓存仍可使用。缺少凭据或接收服务拒绝令牌时，桌面端将日志留在本地，在该盒子可连接时重新获取凭据。
 
 首次配对前的队列归属第一台成功配对的盒子。后续事件归属采集时所选的盒子。桌面端按 5 MiB 轮换日志文件，超过 7 天或队列总大小超过 20 MiB 时删除最早的待上报记录。升级时保留 Windows 应用数据目录，以保留安装 UUID、缓存凭据和队列。
 
@@ -27,7 +27,7 @@ Quantum Harness 和 ClawBox 上报结构化日志，用于排查盒子连接、�
 | 指南中的变量 | 初始化脚本参数 | 示例 |
 | --- | --- | --- |
 | `box_serial` | `--box-serial <factory-box-serial>` | `BOX-EXAMPLE-001` |
-| `diagnostics_endpoint` | `--diagnostics-endpoint <https-log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
+| `diagnostics_endpoint` | `--diagnostics-endpoint <log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
 | `diagnostics_token` | `--diagnostics-token-stdin` 从标准输入读取原始令牌 | `example-box-token-7Jk3mR9q` |
 
 请将示例替换为实际部署值。OTA 指南提供完整命令，包括 `--channel`、`--feed`、`--manifest`、`--bundle`、`--key` 和 `--gateway-config`。阶段 2B 会在停服务前用 `--check-diagnostics` 检查输入或现有配置。已有配置完整时会直接复用。

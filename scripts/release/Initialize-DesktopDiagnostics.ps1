@@ -23,9 +23,10 @@ if (-not (Test-Path -LiteralPath $identity)) {
 }
 $sourceId = ([Guid]::Parse([IO.File]::ReadAllText($identity))).ToString()
 if ($Endpoint -or $TokenFile) {
-    if (-not $Endpoint -or -not $TokenFile -or $Endpoint.Scheme -ne 'https' -or
+    if (-not $Endpoint -or -not $TokenFile -or -not $Endpoint.IsAbsoluteUri -or
+        $Endpoint.Scheme -notin @('http', 'https') -or -not $Endpoint.Host -or $Endpoint.Port -eq 0 -or
         $Endpoint.AbsolutePath -ne '/api/v1/diagnostics/logs' -or $Endpoint.UserInfo -or
-        $Endpoint.Query -or $Endpoint.Fragment) { throw 'Supply an HTTPS diagnostics endpoint and private token file.' }
+        $Endpoint.Query -or $Endpoint.Fragment) { throw 'Supply an HTTP or HTTPS diagnostics endpoint and private token file.' }
     $token = [IO.File]::ReadAllText($TokenFile).Trim()
     if ($token -cnotmatch '^[A-Za-z0-9._~+/-]{16,512}={0,2}$') { throw 'Invalid diagnostics token format.' }
     $staging = Join-Path $directory 'provision.tmp'

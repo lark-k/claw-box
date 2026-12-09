@@ -1,6 +1,6 @@
 # Log Upload API v1
 
-`POST /api/v1/diagnostics/logs` accepts UTF-8 JSON over HTTPS with `Authorization: Bearer <diagnostics-token>` and `Content-Type: application/json`. Box credentials are bound to the factory serial at provisioning and can authenticate uploads from the box or its paired desktops. During rollout, legacy desktop tokens remain bound to their installation UUID. Rotation preserves the credential binding.
+`POST /api/v1/diagnostics/logs` accepts UTF-8 JSON over HTTP or HTTPS with `Authorization: Bearer <diagnostics-token>` and `Content-Type: application/json`. Box credentials are bound to the factory serial at provisioning and can authenticate uploads from the box or its paired desktops. During rollout, legacy desktop tokens remain bound to their installation UUID. Rotation preserves the credential binding.
 
 The body has one required `events` array with 0–100 entries and a maximum encoded body size of 256 KiB. An empty array requests policy. The receiver derives the authenticated identity from the credential.
 

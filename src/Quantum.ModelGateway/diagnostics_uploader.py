@@ -1,4 +1,4 @@
-"""Durable box diagnostics with a single outbound HTTPS worker."""
+"""Durable box diagnostics with a single outbound upload worker."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import datetime
@@ -264,9 +264,11 @@ class Uploader:
             await self.deliver(None, [])
 
 
-def https_post(endpoint, token):
+def post_to_receiver(endpoint, token):
+    connection_type = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+
     def send(body):
-        connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=15)
+        connection = connection_type(endpoint.hostname, endpoint.port, timeout=15)
         try:
             connection.request("POST", endpoint.path, body, {
                 "Content-Type": "application/json", "Authorization": "Bearer " + token,
@@ -321,7 +323,7 @@ async def main():
                         url = diagnostics_endpoint(config.get("endpoint"))
                         # Standalone installations can still use their legacy version configuration.
                         release = VERSION or config["version"]
-                        worker = Uploader(directory, release, https_post(url, token), executor, serial=serial)
+                        worker = Uploader(directory, release, post_to_receiver(url, token), executor, serial=serial)
                 try:
                     data = await asyncio.wait_for(loop.sock_recv(server, 1025), timeout=.25)
                 except TimeoutError:

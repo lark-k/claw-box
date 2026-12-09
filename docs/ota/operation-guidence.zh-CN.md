@@ -55,7 +55,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 | `<downloaded-windows-installer-path>` | `C:/Downloads/quantum-harness-1.5.0-win-x64-unsigned.exe` |
 | `<private-model-gateway-config-path>` | `/root/ota/model-gateway.json` |
 | `<factory-box-serial>` | `BOX-EXAMPLE-001` |
-| `<https-log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
+| `<log-upload-endpoint>` | `https://logs.example.com/api/v1/diagnostics/logs` |
 | `<box-specific-diagnostics-token>` | `example-box-token-7Jk3mR9q` |
 | `<redeployment-backup-directory>` | `/root/clawbox-pre-ota.A1b2C3` |
 | `<feed-config-backup-path>` | `/etc/clawbox-ota/feed.json.backup.A1b2C3` |
@@ -240,15 +240,15 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    gateway_config='<private-model-gateway-config-path>'
-   # 盒子出厂序列号、日志上报 HTTPS 地址和原始令牌。
+   # 盒子出厂序列号、日志上报 HTTP 或 HTTPS 地址和原始令牌。
    box_serial='<factory-box-serial>'
-   diagnostics_endpoint='<https-log-upload-endpoint>'
+   diagnostics_endpoint='<log-upload-endpoint>'
    diagnostics_token='<box-specific-diagnostics-token>'
    ```
 
 2. **对盒子执行一次初始配置。** 使用受支持的干净 RK3568 镜像并校准时间。镜像需包含 RK3568 驱动、支持 D-Bus、GLib 和 cryptography 的 Python、支持回环端口转发的 OpenSSH，以及 NetworkManager、BlueZ 和 Avahi。从盒子的源码检出目录运行，沿用第 1 步设置的 Linux 变量，并使用运维人员准备的私有网关配置。初始配置脚本按签名清单验证下载的应用包，并启动网络服务、模型网关、日志上报服务和 OTA 更新器。
 
-   初始化前，在日志接收服务登记 `source=box`、`sourceId=<factory-box-serial>`，并为盒子分配独立的日志上报令牌。在代码块开头填写网关配置路径、序列号、HTTPS 地址和该盒子的原始令牌，再在盒子上用 Bash 执行。请通过私有运维脚本或配置系统提供实际令牌，避免将其留在终端历史中。脚本会写入设备身份文件、日志上报配置和仅 root 可读写的令牌文件。四项服务都启动后，应输出四行 `active`。随后在接收服务确认该序列号的日志上报请求已被接受。[日志上报 API](../api/diagnostics-v1.md)
+   初始化前，在日志接收服务登记 `source=box`、`sourceId=<factory-box-serial>`，并为盒子分配独立的日志上报令牌。在代码块开头填写网关配置路径、序列号、日志上报地址和该盒子的原始令牌，再在盒子上用 Bash 执行。请通过私有运维脚本或配置系统提供实际令牌，避免将其留在终端历史中。脚本会写入设备身份文件、日志上报配置和仅 root 可读写的令牌文件。四项服务都启动后，应输出四行 `active`。随后在接收服务确认该序列号的日志上报请求已被接受。[日志上报 API](../api/diagnostics-v1.md)
 
    ```bash
    # 任一命令出错即停止，避免下载或校验失败后继续配置。
@@ -325,9 +325,9 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
    gateway_config='/var/lib/quantum-harness/model-gateway.json'
-   # 盒子出厂序列号、日志上报 HTTPS 地址和原始令牌。已配置日志上报的盒子沿用现有值，无需重新赋值。
+   # 盒子出厂序列号、日志上报 HTTP 或 HTTPS 地址和原始令牌。已配置日志上报的盒子沿用现有值，无需重新赋值。
    box_serial='<factory-box-serial>'
-   diagnostics_endpoint='<https-log-upload-endpoint>'
+   diagnostics_endpoint='<log-upload-endpoint>'
    diagnostics_token='<box-specific-diagnostics-token>'
    ```
 

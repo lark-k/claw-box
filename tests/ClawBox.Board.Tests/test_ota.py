@@ -86,7 +86,7 @@ class DiagnosticsProvisioningTests(unittest.TestCase):
     def test_rejects_incomplete_or_invalid_provisioning_without_writing(self):
         for options, secret in (({"box_serial": None}, self.secret),
                                 ({"box_serial": "bad\nserial"}, self.secret),
-                                ({"diagnostics_endpoint": "http://example.test/api/v1/diagnostics/logs"}, self.secret),
+                                ({"diagnostics_endpoint": "ftp://example.test/api/v1/diagnostics/logs"}, self.secret),
                                 ({}, self.secret + "\nextra")):
             args = SimpleNamespace(**(vars(self.args) | options))
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -94,6 +94,11 @@ class DiagnosticsProvisioningTests(unittest.TestCase):
         self.assertFalse(self.serial.exists())
         self.assertFalse(self.config.exists())
         self.assertFalse(self.token.exists())
+
+    def test_provisioning_accepts_http_for_log_uploads(self):
+        self.args.diagnostics_endpoint = "http://example.test:9003/api/v1/diagnostics/logs"
+        provisioning = bootstrap.diagnostics_provisioning(self.args, io.StringIO(self.secret))
+        self.assertEqual(self.args.diagnostics_endpoint, json.loads(provisioning[self.config])["endpoint"])
 
 
 RELEASE_FILES = {
