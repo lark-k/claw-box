@@ -229,20 +229,20 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    在盒子上用 Linux shell 设置第 2 步所需的参数，并在同一个终端继续执行。
 
    ```sh
-   # 选择更新源，再根据更新源标识生成签名清单地址。
-   channel='stable'
-   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
-   # 填写预期版本，以便核对清单。
-   release_version='<release-version>'
    # 指定独立获取的可信公钥，用于验证清单签名。
    public_key='<trusted-ota-public-key-pem-path>'
+   # 选择更新源，再根据更新源标识生成签名清单地址。
+   channel='stable'
+   # 填写预期版本，以便核对清单。
+   release_version='<release-version>'
+   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    # 指定盒子包文件名和下载地址。
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    gateway_config='<private-model-gateway-config-path>'
    # 盒子出厂序列号、日志上报 HTTP 或 HTTPS 地址和原始令牌。
-   box_serial='<factory-box-serial>'
    diagnostics_endpoint='<log-upload-endpoint>'
+   box_serial='<factory-box-serial>'
    diagnostics_token='<box-specific-diagnostics-token>'
    ```
 
@@ -318,16 +318,16 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
    set +x
    # 选择更新源并根据更新源标识生成签名清单地址。
    channel='<pilot-or-stable>'
-   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    release_version='<release-version>'
    public_key='<trusted-ota-public-key-pem-path>'
+   feed="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/ota-$channel/manifest.json"
    # 根据版本生成盒子包文件名和下载地址。
    bundle="ClawBox-$release_version-rk3568.tar.gz"
    artifact_base="https://cnb.cool/quantum.intelligence/claw-box-releases/-/releases/download/v$release_version"
    gateway_config='/var/lib/quantum-harness/model-gateway.json'
    # 盒子出厂序列号、日志上报 HTTP 或 HTTPS 地址和原始令牌。已配置日志上报的盒子沿用现有值，无需重新赋值。
-   box_serial='<factory-box-serial>'
    diagnostics_endpoint='<log-upload-endpoint>'
+   box_serial='<factory-box-serial>'
    diagnostics_token='<box-specific-diagnostics-token>'
    ```
 
