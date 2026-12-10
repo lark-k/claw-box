@@ -29,7 +29,7 @@ Windows 上的 Quantum Harness 安装包和 RK3568 盒子上的配套应用包�
 - [附录 A：通过 CNB 网页发布](#附录-a通过-cnb-网页发布)
 - [附录 B：切换已安装盒子的更新源](#附录-b切换已安装盒子的更新源)
 
-阶段 2 按设备现状选择路径。新电脑和盒子走 2A，已有安装需要重新部署时走 2B，已配置 OTA 的盒子日常更新应用时走阶段 3。
+阶段 2 按设备现状选择路径。新电脑和盒子走 2A，已有安装需要重新部署时走 2B。从日志上报功能加入前的 OTA 版本升级时，必须先按 2B 重新部署。已部署支持日志上报的 OTA 更新器后，日常更新应用时走阶段 3。
 
 每次打开新的 PowerShell 7.4+ 会话时，先执行下面两行。后续命令失败时，PowerShell 会停止当前代码块。
 
@@ -306,7 +306,9 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 ### 部署新版
 
-在盒子本地控制台操作，使用与 OTA 发布版本匹配的源码检出目录。此流程用于两个应用服务均已启用且正在运行的盒子，也适用于已按 `bootstrap-ota.py` 的目录结构安装旧版 OTA 更新器的盒子。开始前退出所有已配对电脑上的 Quantum Harness，完成重新部署后再打开。需要替换 OTA 更新器本身时使用本流程。已配置 OTA 的盒子日常更新应用时，使用阶段 3。
+在盒子本地控制台操作，使用与 OTA 发布版本匹配的源码检出目录。此流程用于两个应用服务均已启用且正在运行的盒子，也适用于已按 `bootstrap-ota.py` 的目录结构安装旧版 OTA 更新器的盒子。需要替换 OTA 更新器本身时使用本流程。开始前退出所有已配对电脑上的 Quantum Harness，完成重新部署后再打开。
+
+**从日志上报功能加入前的 OTA 版本升级时，必须执行本阶段。** 旧版更新器会拒绝包含日志上报模块的 RK3568 应用包。重新部署会安装兼容的 OTA 更新器和 `quantum-diagnostics.service`。重新配对后，后续应用更新使用阶段 3。
 
 重新部署会保留操作系统、SSH 主机密钥、NetworkManager 的 Wi-Fi 配置、盒子身份、日志上报配置、令牌和待上传日志，并重新创建 OTA 和配对状态。开始前先保存可恢复的磁盘镜像。如果操作系统缺少所需的驱动或依赖，请使用干净镜像。重新部署流程尚未在实体盒子上验证。
 
@@ -587,6 +589,8 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 
 ## 阶段 3：应用内 OTA 更新与故障排查
 
+从日志上报功能加入前的 OTA 版本升级时，请先执行[阶段 2B](#阶段-2b在已安装的设备上重新部署)。
+
 应用内更新由已配对且与盒子保持连接的电脑发起。两端都需要更新时，Windows 先下载并验证安装包。随后，盒子准备并安装应用包，检查服务状态，启用失败时执行回滚。盒子报告更新成功且目标版本运行正常后，Windows 才会安装更新。如果任一端的版本高于更新源提供的版本，应用将停止更新并显示已安装版本和可用版本。
 
 正常使用要求两端版本一致，因此其他已配对电脑可能暂时失去访问权限。如果某台电脑无法连接盒子并读取其版本号，请向运维人员确认盒子的当前版本，并获取对应版本的官方下载链接。下载安装包后双击运行。回滚和运维恢复流程见[试点验收和故障检查](#试点验收和故障检查)和[OTA 更新策略](README.zh-CN.md)。
@@ -596,6 +600,7 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 - 用签名清单验证初始 Windows 安装包，在两台电脑安装并分别与盒子配对。发布较新的试点版，测试仅更新 Windows、仅更新盒子和两端一起更新。
 - 验证 BLE 发现和配对、Wi-Fi 设置、模型发现及流式对话。检查第二台电脑是否会暂时失去访问权限，并测试启用新版本时断线重连。
 - 使用缓存安装包测试 HTTP 范围差分下载，并验证无缓存时回退到完整下载。确认更新源版本低于任一端的已安装版本时不会提供更新。测试启动失败或断电后的回滚。
+- 在首次安装或重新部署后，以及完成应用内更新后，确认日志接收服务收到盒子和两台已配对 Windows 电脑的新事件。按盒子序列号核对盒子事件，按各电脑的安装 UUID 核对桌面事件。即使 OTA 显示成功，也要单独验证日志上报。若未收到事件，请检查上报状态及盒子的 `quantum-diagnostics.service` 日志。[日志上报指南](../diagnostic_logs/README.zh-CN.md)
 
 启用失败时，检查保留的更新状态和两个应用服务的日志。如果回滚也失败，须由运维人员恢复后再发起更新。Debian 系统镜像、内核和驱动按各自的维护流程处理。
 
@@ -604,8 +609,8 @@ python3 -B scripts/release/verify-ota-release.py --feed "$feed" \
 ```sh
 # 读取保留的更新结果，查看目标版本和最近阶段。
 sudo cat /var/lib/clawbox-ota/status.json
-# 查看本次启动的更新器和应用日志，定位启用或回滚失败的原因。
-sudo journalctl -u clawbox-ota.service -u clawbox-network.service -u quantum-model-gateway.service -b --no-pager -n 100
+# 查看本次启动的更新器、应用和日志上报服务日志。
+sudo journalctl -u clawbox-ota.service -u clawbox-network.service -u quantum-model-gateway.service -u quantum-diagnostics.service -b --no-pager -n 100
 ```
 
 ## 附录 A：通过 CNB 网页发布
