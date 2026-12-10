@@ -10,6 +10,7 @@ export function boxModelFailure(code: unknown, message?: string, provider?: stri
   switch (code) {
     case 'TRANSPORT': return 'boxFailure.transport'
     case 'TIMEOUT': return 'boxFailure.timeout'
+    case 'STREAM_CLOSED': return 'boxFailure.streamClosed'
     case 'NO_ADAPTER':
     case 'UNKNOWN_MODEL':
     case 'SERVER':

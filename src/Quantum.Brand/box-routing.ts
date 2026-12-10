@@ -38,10 +38,28 @@ async function readGatewayJson(response: Response): Promise<unknown> {
 type Availability = { model?: string; retryAt: number }
 type TurnRoute = { model?: string; stopped?: boolean; operationId?: string }
 
-function diagnostic(kind: 'selected' | 'fallback' | 'failure', operationId: string, port: number) {
+type DiagnosticDetails = { phase: 'catalog' | 'response_headers' | 'stream' | 'route'; code: string; httpStatus?: number }
+
+function fetchFailure(error: unknown): string {
+  const failure = record(error)
+  const code = record(failure.cause).code ?? failure.code
+  switch (code) {
+    case 'ETIMEDOUT':
+    case 'UND_ERR_CONNECT_TIMEOUT':
+    case 'UND_ERR_HEADERS_TIMEOUT':
+    case 'UND_ERR_BODY_TIMEOUT': return 'TIMEOUT'
+    case 'ECONNREFUSED': return 'CONNECTION_REFUSED'
+    case 'ECONNRESET':
+    case 'EPIPE':
+    case 'UND_ERR_SOCKET': return 'CONNECTION_DROPPED'
+    default: return failure.name === 'TimeoutError' ? 'TIMEOUT' : 'TRANSPORT'
+  }
+}
+
+function diagnostic(kind: 'selected' | 'fallback' | 'failure' | 'unavailable', operationId: string, port: number, details?: DiagnosticDetails) {
   const pipe = process.env.QUANTUM_DIAGNOSTICS_PIPE
   if (process.platform !== 'win32' || !pipe?.startsWith('\\\\.\\pipe\\quantum-diagnostics-')) return
-  const client = createConnection(pipe, () => client.end(JSON.stringify({ kind, operationId, port })))
+  const client = createConnection(pipe, () => client.end(JSON.stringify({ kind, operationId, port, ...details })))
   client.setTimeout(1000, () => client.destroy())
   client.on('error', () => client.destroy())
   client.unref()
@@ -79,16 +97,28 @@ export class QuantumBoxRouter {
   }
 
   private async catalog(headers: Headers, signal: AbortSignal): Promise<string[]> {
-    const response = await this.send(`${this.base}/models`, {
-      headers: { Authorization: headers.get('authorization') ?? '' },
-      redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
-    })
-    if (!response.ok) {
-      void response.body?.cancel().catch(() => {})
-      throw new Error(`Quantum Box model catalog unavailable (${response.status})`)
+    const id = randomUUID()
+    let response: Response | undefined
+    let data: unknown
+    try {
+      response = await this.send(`${this.base}/models`, {
+        headers: { Authorization: headers.get('authorization') ?? '', 'X-Quantum-Operation-Id': id },
+        redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+      })
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {})
+        throw new Error(`Quantum Box model catalog unavailable (${response.status})`)
+      }
+      data = record(await readGatewayJson(response)).data
+      if (!Array.isArray(data)) throw new SyntaxError('Invalid Quantum Box model catalog')
+    } catch (error) {
+      if (!signal.aborted) diagnostic('failure', id, this.port, {
+        phase: 'catalog', code: response && !response.ok ? 'HTTP_STATUS' : error instanceof SyntaxError ? 'INVALID_RESPONSE' : fetchFailure(error),
+        httpStatus: response && !response.ok ? response.status : undefined,
+      })
+      throw error
     }
-    const data = record(await readGatewayJson(response)).data
-    if (!Array.isArray(data)) throw new Error('Invalid Quantum Box model catalog')
+    if (data.length === 0) diagnostic('unavailable', id, this.port, { phase: 'catalog', code: 'EMPTY_CATALOG' })
     const ids = data.map(item => record(item).id)
       .filter((id): id is string => typeof id === 'string' && id.length <= 290 && !/[\x00-\x1f\x7f]/u.test(id))
     const models = orderedBoxModels(ids)
@@ -167,7 +197,7 @@ export class QuantumBoxRouter {
     if (signal !== undefined) this.turns.set(signal, turn)
     const fail = (code: string) => {
       if (turn.model !== undefined && !signal?.aborted && recoverableStreamFailures.has(code)) {
-        if (!turn.stopped && turn.operationId) diagnostic('failure', turn.operationId, this.port)
+        if (!turn.stopped && turn.operationId) diagnostic('failure', turn.operationId, this.port, { phase: 'stream', code })
         this.markUnavailable(turn.model)
         turn.stopped = true
       }
@@ -196,15 +226,16 @@ export class QuantumBoxRouter {
           if (response.ok) {
             turn.model = model
             diagnostic('selected', operationId, this.port)
-          } else if (rejected.has(response.status) || response.status >= 500) {
-            this.markUnavailable(model)
-            diagnostic(rejected.has(response.status) ? 'fallback' : 'failure', operationId, this.port)
+          } else {
+            if (rejected.has(response.status) || response.status >= 500) this.markUnavailable(model)
+            diagnostic(rejected.has(response.status) ? 'fallback' : 'failure', operationId, this.port,
+              { phase: 'response_headers', code: 'HTTP_STATUS', httpStatus: response.status })
           }
           return response
         } catch (error) {
           if (!signal?.aborted) {
             this.markUnavailable(model)
-            diagnostic('failure', operationId, this.port)
+            diagnostic('failure', operationId, this.port, { phase: 'response_headers', code: fetchFailure(error) })
           }
           turn.stopped = true
           throw error
@@ -238,6 +269,7 @@ export class QuantumBoxRouter {
         }
       }
       turn.stopped = true
+      diagnostic('unavailable', turn.operationId ?? randomUUID(), this.port, { phase: 'route', code: 'NO_ELIGIBLE_MODEL' })
       return unavailable()
     }
     return { fetch: routedFetch, fail }
@@ -257,10 +289,12 @@ export class QuantumBoxRouter {
       try {
         const response = await this.send(input, { ...init, headers })
         if (response.ok) active = operation
-        diagnostic(response.ok ? 'selected' : 'failure', operation.id, this.port)
+        diagnostic(response.ok ? 'selected' : 'failure', operation.id, this.port, response.ok ? undefined
+          : { phase: 'response_headers', code: 'HTTP_STATUS', httpStatus: response.status })
         return response
       } catch (error) {
-        if (!operation.signal?.aborted) diagnostic('failure', operation.id, this.port)
+        if (!operation.signal?.aborted) diagnostic('failure', operation.id, this.port,
+          { phase: 'response_headers', code: fetchFailure(error) })
         throw error
       }
     }
@@ -268,7 +302,7 @@ export class QuantumBoxRouter {
       fetch: observedFetch,
       fail: (code: string) => {
         if (!active || active.signal?.aborted || !recoverableStreamFailures.has(code)) return
-        diagnostic('failure', active.id, this.port)
+        diagnostic('failure', active.id, this.port, { phase: 'stream', code })
         active = undefined
       },
     }

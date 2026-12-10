@@ -9,7 +9,7 @@ import os
 import subprocess
 import tempfile
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 source_dir = Path(__file__).parents[2] / 'src/Quantum.ModelGateway'
@@ -44,6 +44,40 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.server.release.wait(2)
         self.wfile.write(b'data: [DONE]\n\n')
+
+
+class RelayDiagnosticsTests(unittest.TestCase):
+    def test_upstream_model_rejection_is_not_reported_as_a_stream_drop(self):
+        handler = Mock()
+        upstream = handler.server.connection.return_value
+        upstream.getresponse.return_value.status = 404
+        with patch.object(gateway, 'emit') as emit:
+            gateway.Handler.forward(handler, ('test', None, SERVER_TOKEN), b'{}')
+        emit.assert_called_once_with('box.gateway.model_unavailable', handler.pairing_id, handler.operation_id,
+                                     phase='upstream_headers', code='UPSTREAM_ROUTE_REJECTED',
+                                     httpStatus=404, upstreamId='test')
+        handler.error.assert_called_once_with(404, 'model_service_error')
+
+    def test_relay_separates_upstream_timeout_and_downstream_disconnect(self):
+        for error, phase, code in (
+            (TimeoutError(), 'upstream_read', 'TIMEOUT'),
+            (BrokenPipeError(), 'downstream_write', 'CONNECTION_DROPPED'),
+        ):
+            with self.subTest(phase=phase), patch.object(gateway, 'emit') as emit:
+                handler = Mock()
+                handler.pairing_id = 'pairing'
+                handler.operation_id = 'operation'
+                response = handler.server.connection.return_value.getresponse.return_value
+                response.status = 200
+                response.read1.return_value = b'data: chunk\n\n'
+                if phase == 'upstream_read':
+                    response.read1.side_effect = error
+                else:
+                    handler.wfile.write.side_effect = error
+                gateway.Handler.forward(handler, ('test', None, SERVER_TOKEN), b'{}')
+                emit.assert_called_with('box.gateway.stream_failed', 'pairing', 'operation',
+                                        phase=phase, code=code, errno=None, upstreamId='test')
+                handler.error.assert_not_called()
 
 
 class Tests(unittest.TestCase):
@@ -98,7 +132,7 @@ class Tests(unittest.TestCase):
                 result = self.request(token=client, extra={'X-Quantum-Operation-Id': operation})
                 self.assertEqual(result.status, 200)
                 result.read()
-                emit.assert_called_once_with('box.gateway.upstream_selected', pair, operation)
+                emit.assert_called_once_with('box.gateway.upstream_selected', pair, operation, upstreamId='legacy')
             self.assertIsNone(self.model.received_operation)
 
     def test_ota_gateway_only_relays_matching_desktop_release(self):
@@ -225,7 +259,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.model.received_auth, 'Bearer ' + SERVER_TOKEN)
 
     def test_large_body_is_rejected_before_reading(self):
-        self.assertEqual(self.request(extra={'Content-Length': str(33 * 1024 * 1024)}).status, 413)
+        self.assertEqual(self.request(extra={'Content-Length': str(33 * 1024 * 1024)}, body=b'').status, 413)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows launcher configuration')

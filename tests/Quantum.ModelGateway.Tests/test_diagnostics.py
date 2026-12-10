@@ -128,7 +128,8 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             worker = Uploader(directory, "1.4.0", post, serial=SERIAL)
-            worker.receive({"eventName": "box.gateway.stream_failed", "prompt": "sensitive"})
+            worker.receive({"eventName": "box.gateway.stream_failed", "prompt": "sensitive",
+                            "phase": "upstream_read", "code": "TIMEOUT"})
             file, rows, _ = worker.batch()
             self.assertFalse(await worker.deliver(file, rows))
             self.assertEqual(1, len(rows))
@@ -141,6 +142,7 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(requests[0], requests[1])
             self.assertEqual(2, len(persisted))
             self.assertNotIn("sensitive", json.dumps(requests))
+            self.assertEqual({"phase": "upstream_read", "code": "TIMEOUT"}, requests[0][0]["attributes"])
             self.assertEqual("diagnostics.upload_recovered", requests[2][0]["eventName"])
 
     async def test_off_pauses_pending_delivery_until_policy_expires(self):

@@ -234,12 +234,17 @@ export class DesktopDiagnosticsSession {
       next = { key: createHash('sha256').update(boxIdentity).digest('hex'), port: localPort, gatewayToken: token,
         id: typeof pairingId === 'string' ? pairingId : undefined }
     }
+    const previous = this.connection
+    const newTunnel = next !== undefined && (previous?.key !== next.key || previous?.port !== next.port)
+    if (newTunnel && previous) this.current()?.recordLifecycle('desktop.tunnel.closed',
+      { reason: 'REPLACED' }, { pairingId: previous.id })
     if (this.connection?.key !== next?.key || this.connection?.port !== next?.port
       || this.connection?.gatewayToken !== next?.gatewayToken || this.connection?.id !== next?.id) {
       this.connection = next
       this.retryAt = this.failures = 0
     }
     this.refresh()
+    if (newTunnel) this.current()?.recordLifecycle('desktop.tunnel.connected', {}, { pairingId: next.id })
   }
 
   current() { return this.workers.get(this.selection.last ?? 'unassigned') }
@@ -260,5 +265,12 @@ export class DesktopDiagnosticsSession {
   close() {
     this.closed = true
     this.stopWorkers()
+  }
+
+  shutdown() {
+    this.current()?.recordLifecycle('desktop.shutdown', {
+      reason: 'APP_QUIT', activeTunnel: this.connection ? 1 : 0,
+    }, { pairingId: this.connection?.id })
+    this.close()
   }
 }

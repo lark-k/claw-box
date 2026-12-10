@@ -4,6 +4,7 @@ import { get } from 'node:http'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { DesktopDiagnosticsSession } from './quantum-diagnostics-session.ts'
+import { modelDiagnosticAttributes } from './quantum-diagnostics.ts'
 
 function requestCredential(port: number, token: string, release?: string): Promise<unknown> {
   const prefix = release && /^(0|[1-9]\d{0,7})(\.(0|[1-9]\d{0,7})){2}$/.test(release) ? '/app/' + release : ''
@@ -54,14 +55,15 @@ export function startDesktopDiagnostics(otaRelease?: string) {
     })
     socket.on('end', () => {
       try {
-        const { kind, operationId, port } = JSON.parse(message)
-        const names = { selected: 'desktop.model.selected', fallback: 'desktop.model.fallback', failure: 'desktop.model.stream_failed' }
-        if (kind !== 'selected' && kind !== 'fallback' && kind !== 'failure') return
+        const { kind, operationId, port, code, httpStatus, phase } = JSON.parse(message)
+        const names = { selected: 'desktop.model.selected', fallback: 'desktop.model.fallback', failure: 'desktop.model.stream_failed',
+          unavailable: 'desktop.model.unavailable' }
+        if (kind !== 'selected' && kind !== 'fallback' && kind !== 'failure' && kind !== 'unavailable') return
         if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof operationId !== 'string') return
         const pairing = session.pairing()
         if (!pairing || pairing.port !== port) return
-        session.current()?.record(names[kind as keyof typeof names], kind === 'failure' ? 'error' : kind === 'fallback' ? 'warning' : 'info',
-          {}, { operationId, ...(pairing.id ? { pairingId: pairing.id } : {}) })
+        session.current()?.record(names[kind as keyof typeof names], kind === 'selected' ? 'info' : kind === 'failure' ? 'error' : 'warning',
+          modelDiagnosticAttributes(code, httpStatus, phase), { operationId, ...(pairing.id ? { pairingId: pairing.id } : {}) })
       } catch { /* Ignore malformed records. */ }
     })
   })
@@ -79,11 +81,19 @@ export function startDesktopDiagnostics(otaRelease?: string) {
     connection: (value: unknown) => session.connected(value),
     companion: (value: unknown) => {
       const pairing = session.pairing()
+      if (typeof value === 'object' && value && 'operation' in value && value.operation === 'companion-exit'
+        && 'reason' in value && (value.reason === 'COMPANION_EXIT' || value.reason === 'COMPANION_TIMEOUT'
+          || value.reason === 'COMPANION_PROTOCOL')) {
+        session.current()?.recordLifecycle(pairing ? 'desktop.tunnel.dropped' : 'desktop.companion.exited',
+          { reason: value.reason, ...(pairing ? { code: 'CONNECTION_DROPPED' } : {}) }, { pairingId: pairing?.id }, 'warning')
+        session.connected({ connected: false })
+        return
+      }
       if (pairing?.id && typeof value === 'object' && value && 'pairingId' in value
         && typeof value.pairingId === 'string' && value.pairingId !== pairing.id) return
       session.current()?.companion(value)
     },
     updateFailed: () => session.current()?.record('desktop.update.failed', 'warning'),
-    close: () => { clearInterval(timer); session.close(); if (server && server.listening) server.close() },
+    close: () => { clearInterval(timer); session.shutdown(); if (server && server.listening) server.close() },
   }
 }

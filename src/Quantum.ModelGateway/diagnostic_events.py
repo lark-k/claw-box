@@ -64,9 +64,13 @@ _pending_drops = 0
 _last_overflow_warning = float("-inf")
 EVENTS = {
     "box.gateway.started": "info",
+    "box.gateway.stopping": "info",
+    "box.gateway.stopped": "info",
+    "box.gateway.model_unavailable": "warning",
     "box.gateway.upstream_selected": "info",
     "box.gateway.upstream_failed": "warning",
     "box.gateway.stream_failed": "error",
+    "box.gateway.request_failed": "warning",
     "box.network.started": "info",
     "box.network.paired": "info",
     "box.network.wifi_changed": "info",
@@ -81,7 +85,32 @@ def identifier(value):
         return None
 
 
-def emit(name, pairing_id=None, operation_id=None):
+def gateway_attributes(value):
+    attrs = {}
+    for key, allowed in (
+        ("phase", {"catalog", "route", "request_body", "gateway", "upstream_connect", "upstream_request",
+                   "upstream_headers", "upstream_read", "downstream_write"}),
+        ("code", {"TIMEOUT", "CONNECTION_DROPPED", "CONNECTION_REFUSED", "DNS", "TLS", "PROTOCOL",
+                  "IO", "HTTP_STATUS", "INVALID_RESPONSE", "EMPTY_CATALOG", "MODEL_NOT_IN_CATALOG",
+                  "ALL_CANDIDATES_FAILED", "UPSTREAM_ROUTE_REJECTED"}),
+        ("reason", {"SERVICE_START", "SIGTERM", "KEYBOARD_INTERRUPT", "SERVER_EXIT"}),
+    ):
+        item = value.get(key)
+        if isinstance(item, str) and item in allowed:
+            attrs[key] = item
+    for key, maximum in (("httpStatus", 599), ("errno", 65535), ("processId", 2**31 - 1)):
+        item = value.get(key)
+        if type(item) is int and 0 < item <= maximum:
+            attrs[key] = item
+    if boot_id := identifier(value.get("bootId")):
+        attrs["bootId"] = boot_id
+    upstream = value.get("upstreamId")
+    if isinstance(upstream, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", upstream):
+        attrs["upstreamId"] = upstream
+    return attrs
+
+
+def emit(name, pairing_id=None, operation_id=None, **details):
     global _pending_drops, _last_overflow_warning
     severity = EVENTS.get(name)
     if severity is None:
@@ -92,7 +121,10 @@ def emit(name, pairing_id=None, operation_id=None):
     for key, item in (("pairingId", pairing_id), ("operationId", operation_id)):
         if normalized := identifier(item):
             value[key] = normalized
-    LOGGER.log(getattr(logging, "INFO" if severity == "info" else severity.upper()), "%s", name)
+    attrs = gateway_attributes(details)
+    value.update(attrs)
+    if severity != "info" or name in {"box.gateway.started", "box.gateway.stopping", "box.gateway.stopped"}:
+        LOGGER.log(getattr(logging, severity.upper()), "%s %s", name, json.dumps(value, sort_keys=True))
     with _transport_lock:
         if _pending_drops:
             value["transportDropped"] = _pending_drops

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -66,6 +67,8 @@ public sealed class QuantumBoxConnection : IDisposable
             ssh ? profile?.Token : null, profile?.ContextWindow, ssh ? "wifi" : null, profile?.PairingId, ssh ? profile?.Fingerprint : null);
     }
 
+    public string? TunnelLossReason => tunnel is { Alive: false } stopped ? stopped.LossReason : null;
+
     public Task<JsonElement> UpdateRequest(string operation, string target, CancellationToken cancellation, string? expectedBox = null)
     {
         QuantumModelTunnel current = tunnel ?? throw new InvalidOperationException("The box update connection is unavailable.");
@@ -75,11 +78,12 @@ public sealed class QuantumBoxConnection : IDisposable
     }
 
     // Discovery is performed through the authenticated SSH tunnel; no server credential reaches Windows.
-    public async Task<string[]> ListModels(CancellationToken cancellation)
+    public async Task<string[]> ListModels(CancellationToken cancellation, Guid? operationId = null)
     {
         QuantumModelTunnel current = tunnel ?? throw new InvalidOperationException("盒子未连接。");
         Profile active = profile ?? throw new InvalidOperationException("盒子未连接。");
         using HttpClient http = CreateGatewayClient(active, TimeSpan.FromSeconds(20), 1024 * 1024);
+        if (operationId is Guid id) http.DefaultRequestHeaders.Add("X-Quantum-Operation-Id", id.ToString());
         using HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{current.LocalPort}{GatewayApi}/models", cancellation);
         response.EnsureSuccessStatusCode();
         byte[] bytes = await response.Content.ReadAsByteArrayAsync(cancellation);
@@ -92,12 +96,13 @@ public sealed class QuantumBoxConnection : IDisposable
     }
 
     // Only called during user-initiated setup. No user content or tools enter the probe.
-    public async Task<bool> VerifyModel(string model, CancellationToken cancellation)
+    public async Task<bool> VerifyModel(string model, CancellationToken cancellation, Guid? operationId = null)
     {
         if (string.IsNullOrWhiteSpace(model) || model.Length > 290 || model.Any(char.IsControl)) throw new ArgumentException("模型标识无效。");
         QuantumModelTunnel current = tunnel ?? throw new InvalidOperationException("盒子未连接。");
         Profile active = profile ?? throw new InvalidOperationException("盒子未连接。");
         using HttpClient http = CreateGatewayClient(active, TimeSpan.FromSeconds(45), 64 * 1024);
+        if (operationId is Guid id) http.DefaultRequestHeaders.Add("X-Quantum-Operation-Id", id.ToString());
         using StringContent request = new(JsonSerializer.Serialize(new
         {
             model,
@@ -111,13 +116,13 @@ public sealed class QuantumBoxConnection : IDisposable
             using HttpResponseMessage response = await http.PostAsync($"http://127.0.0.1:{current.LocalPort}{GatewayApi}/chat/completions", request, cancellation);
             response.EnsureSuccessStatusCode();
             if (!HasCompletedModelProbe(await response.Content.ReadAsStringAsync(cancellation)))
-                throw new JsonException();
+                throw new EndOfStreamException();
             return true;
         }
-        catch (Exception error) when (error is HttpRequestException or JsonException ||
+        catch (Exception error) when (error is HttpRequestException or JsonException or EndOfStreamException ||
                                      error is OperationCanceledException && !cancellation.IsCancellationRequested)
         {
-            throw new RuntimeStartupException(StartupFailureKind.Network, "已连到盒子，但模型服务没有返回有效应答。请重试模型验证。");
+            throw new RuntimeStartupException(StartupFailureKind.Network, "已连到盒子，但模型服务没有返回有效应答。请重试模型验证。", error);
         }
     }
 
@@ -228,7 +233,7 @@ public sealed class QuantumBoxConnection : IDisposable
         {
             NearbyBoard[] boards;
             try { boards = await BluetoothNetwork.Discover(cancellation); }
-            catch (WirelessException) { throw new RuntimeStartupException(error.Kind, error.Message); }
+            catch (WirelessException) { throw new RuntimeStartupException(error.Kind, error.Message, error.InnerException); }
             foreach (NearbyBoard board in boards)
             {
                 try { return await PairWireless(board.Address, null, profile.Port, null, null, cancellation, selectedByUser: false); }
@@ -266,7 +271,7 @@ public sealed class QuantumBoxConnection : IDisposable
             catch (Exception error) when (error is HttpRequestException { StatusCode: null or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError } ||
                                          error is OperationCanceledException && !cancellation.IsCancellationRequested)
             {
-                throw new RuntimeStartupException(StartupFailureKind.Network, "已建立网络连接，但盒子的模型服务暂未就绪。请稍后重试。");
+                throw new RuntimeStartupException(StartupFailureKind.Network, "已建立网络连接，但盒子的模型服务暂未就绪。请稍后重试。", error);
             }
             BoardSetup.RejectLinkedFile(profilePath);
             BoardSetup.AtomicWrite(profilePath, JsonSerializer.Serialize(next, Json));
