@@ -28,7 +28,7 @@ export function modelDiagnosticAttributes(code: unknown, httpStatus: unknown, ph
   if (typeof phase === 'string' && modelPhases.has(phase)) attributes.phase = phase
   return attributes
 }
-type Metadata = { pairingId?: string; operationId?: string }
+type Metadata = { pairingId?: string | undefined; operationId?: string | undefined }
 type Status = { lastSuccess?: number; failure?: string; outage?: number; outageDrops?: number; dropped: number; pending?: number }
 type RecordLine = { line: string; end: number }
 export type BoxUploadCredential = { endpoint: string; token: string; serialNumber: string }
