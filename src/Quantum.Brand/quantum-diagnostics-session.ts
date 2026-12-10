@@ -244,7 +244,7 @@ export class DesktopDiagnosticsSession {
       this.retryAt = this.failures = 0
     }
     this.refresh()
-    if (newTunnel) this.current()?.recordLifecycle('desktop.tunnel.connected', {}, { pairingId: next.id })
+    if (newTunnel && next) this.current()?.recordLifecycle('desktop.tunnel.connected', {}, { pairingId: next.id })
   }
 
   current() { return this.workers.get(this.selection.last ?? 'unassigned') }

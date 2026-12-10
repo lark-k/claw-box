@@ -38,7 +38,7 @@ async function readGatewayJson(response: Response): Promise<unknown> {
 type Availability = { model?: string; retryAt: number }
 type TurnRoute = { model?: string; stopped?: boolean; operationId?: string }
 
-type DiagnosticDetails = { phase: 'catalog' | 'response_headers' | 'stream' | 'route'; code: string; httpStatus?: number }
+type DiagnosticDetails = { phase: 'catalog' | 'response_headers' | 'stream' | 'route'; code: string; httpStatus?: number | undefined }
 
 function fetchFailure(error: unknown): string {
   const failure = record(error)
