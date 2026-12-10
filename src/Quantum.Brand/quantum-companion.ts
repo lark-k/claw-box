@@ -24,7 +24,7 @@ export class QuantumCompanion {
     return await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        this.dispose()
+        this.dispose('COMPANION_TIMEOUT')
         reject(new Error('Box connection timed out'))
       }, 190_000)
       this.pending.set(id, { resolve, reject, timer })
@@ -46,7 +46,7 @@ export class QuantumCompanion {
     this.child = child
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     lines.on('line', (line) => {
-      if (line.length > 32768) { this.dispose(); return }
+      if (line.length > 32768) { this.dispose('COMPANION_PROTOCOL'); return }
       try {
         const message: unknown = JSON.parse(line)
         if (typeof message !== 'object' || message === null || !('id' in message) || typeof message.id !== 'string') return
@@ -56,7 +56,7 @@ export class QuantumCompanion {
         this.pending.delete(message.id)
         if ('ok' in message && message.ok === true && 'result' in message) entry.resolve(message.result)
         else entry.reject(new Error('error' in message && typeof message.error === 'string' ? message.error.slice(0, 256) : 'Box connection failed'))
-      } catch { this.dispose() }
+      } catch { this.dispose('COMPANION_PROTOCOL') }
     })
     let diagnosticLine = ''
     let oversized = false
@@ -77,6 +77,7 @@ export class QuantumCompanion {
     const ended = () => {
       if (this.child !== child) return
       this.child = undefined
+      this.diagnostic?.({ operation: 'companion-exit', reason: 'COMPANION_EXIT' })
       for (const entry of this.pending.values()) { clearTimeout(entry.timer); entry.reject(new Error('Box connection is unavailable')) }
       this.pending.clear()
     }
@@ -85,9 +86,10 @@ export class QuantumCompanion {
     return child
   }
 
-  dispose(): void {
+  dispose(reason?: 'COMPANION_TIMEOUT' | 'COMPANION_PROTOCOL'): void {
     const child = this.child
     this.child = undefined
+    if (child && reason) this.diagnostic?.({ operation: 'companion-exit', reason })
     child?.kill()
     for (const entry of this.pending.values()) { clearTimeout(entry.timer); entry.reject(new Error('Box connection closed')) }
     this.pending.clear()

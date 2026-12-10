@@ -42,6 +42,28 @@ Routine OTA updates restart the uploader from the active release. The device ide
 - On the box, check `sudo systemctl status quantum-diagnostics.service` and `sudo journalctl -u quantum-diagnostics.service -b`. A running service can still have queued events while the receiver is unreachable.
 - To stop uploads and clear queued events, set `enabled` to `false` in the desktop profile's `diagnostics/admin.json` or the box's `/etc/quantum-diagnostics/config.json` while the client is running.
 
+## Diagnose a model failure
+
+For a model failure, compare events with the same `operationId`. Desktop companion events
+identify catalog reads (`models`), setup inference (`verify-model`), and observed SSH
+connection loss. SSH state changes are correlated by pairing and time. Look for
+`desktop.tunnel.connected`, `desktop.tunnel.dropped`, `desktop.tunnel.closed`, and
+`desktop.shutdown`. A drop can include the SSH or socket reason if the library
+reported one. `SSH_STATE_LOST` means the desktop observed the state change without
+receiving a specific cause. Desktop model events include the request phase and error category.
+Look for `desktop.model.unavailable` and `box.gateway.model_unavailable` for catalog
+and routing failures.
+On the box, `box.gateway.stream_failed` distinguishes `upstream_read` from
+`downstream_write` and includes an error category such as `TIMEOUT` or
+`CONNECTION_DROPPED`. HTTP errors include the status. Gateway warnings and errors
+also reach the `quantum-model-gateway.service` journal. Gateway start and stop events
+include the Linux boot ID and gateway process ID. A `box.gateway.stopping` record
+marks receipt of the service stop signal before outstanding requests drain. A changed boot ID identifies a box
+reboot. A gateway start with the same boot ID and a different process ID identifies
+a service restart. An abrupt power loss can leave no stop event. If the upstream server sends
+a clean EOF without a completion marker and no length was declared, the desktop
+may be the only side that reports `STREAM_CLOSED`.
+
 ## Add a log event
 
 Use an event name and attributes from the API contract. When introducing an event, update the client allowlist and the contract together. Keep credentials, Wi-Fi passwords, prompts, and raw exception text out of the event.

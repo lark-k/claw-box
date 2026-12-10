@@ -15,7 +15,7 @@ import uuid
 
 from diagnostic_events import (
     CONFIG_FILE, EVENTS, RELEASE_ID, SERIAL_FILE, SOCKET, TOKEN_FORMAT, VERSION,
-    diagnostics_endpoint, identifier, serial_number,
+    diagnostics_endpoint, gateway_attributes, identifier, serial_number,
 )
 
 LEVELS = ("trace", "debug", "info", "warning", "error", "critical", "off")
@@ -121,7 +121,7 @@ class Uploader:
             if type(dropped) is int and 0 < dropped <= 2**53 - 1:
                 self.drop(dropped)
             version = value.get("version")
-            self.record(name, EVENTS[name], event_version=version if isinstance(version, str) and RELEASE_ID.fullmatch(version) else None,
+            self.record(name, EVENTS[name], gateway_attributes(value), event_version=version if isinstance(version, str) and RELEASE_ID.fullmatch(version) else None,
                         pairingId=value.get("pairingId"), operationId=value.get("operationId"))
 
     def persist(self, force=False):

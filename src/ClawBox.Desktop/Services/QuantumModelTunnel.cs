@@ -19,8 +19,11 @@ public sealed class QuantumModelTunnel : IDisposable
     private readonly string boxIdentity;
     private bool identityMismatch;
     private int disposed;
+    private string? sessionError;
 
     public bool Alive => disposed == 0 && client.IsConnected && forward.IsStarted;
+    internal string LossReason => Volatile.Read(ref sessionError)
+        ?? (client.IsConnected ? "FORWARD_STOPPED" : "SSH_STATE_LOST");
     public uint LocalPort => Alive ? forward.BoundPort : throw new InvalidOperationException("Tunnel is not connected.");
 
     public QuantumModelTunnel(string host, int port, string fingerprint, string identityFile)
@@ -34,6 +37,7 @@ public sealed class QuantumModelTunnel : IDisposable
         { Timeout = TimeSpan.FromSeconds(10), ChannelCloseTimeout = TimeSpan.FromSeconds(2) };
         foreach (string algorithm in info.HostKeyAlgorithms.Keys.Where(name => name != "ssh-ed25519").ToArray()) info.HostKeyAlgorithms.Remove(algorithm);
         client = new(info) { KeepAliveInterval = TimeSpan.FromSeconds(15) };
+        client.ErrorOccurred += (_, args) => Interlocked.CompareExchange(ref sessionError, FailureReason(args.Exception), null);
         client.HostKeyReceived += (_, args) =>
         {
             args.CanTrust = args.HostKeyName == "ssh-ed25519" && "SHA256:" + Convert.ToBase64String(SHA256.HashData(args.HostKey)).TrimEnd('=') == fingerprint;
@@ -43,6 +47,19 @@ public sealed class QuantumModelTunnel : IDisposable
         forward = new("127.0.0.1", 0, "127.0.0.1", 18792);
         otaForward = new("127.0.0.1", 0, "127.0.0.1", 18793);
     }
+
+    internal static string FailureReason(Exception error) => error switch
+    {
+        SshOperationTimeoutException or SocketException { SocketErrorCode: SocketError.TimedOut } => "TIMEOUT",
+        SocketException { SocketErrorCode: SocketError.ConnectionRefused } => "CONNECTION_REFUSED",
+        SocketException { SocketErrorCode: SocketError.ConnectionReset or SocketError.ConnectionAborted } => "SOCKET_RESET",
+        SocketException { SocketErrorCode: SocketError.NetworkDown or SocketError.NetworkUnreachable or SocketError.HostUnreachable } => "NETWORK_UNREACHABLE",
+        SshConnectionException { DisconnectReason: Renci.SshNet.Messages.Transport.DisconnectReason.ByApplication } => "SSH_PEER_CLOSED",
+        SshConnectionException { DisconnectReason: Renci.SshNet.Messages.Transport.DisconnectReason.ProtocolError } => "SSH_PROTOCOL_ERROR",
+        SshConnectionException { InnerException: SocketException socket } => FailureReason(socket),
+        SshConnectionException => "SSH_SESSION_ERROR",
+        _ => "SSH_ERROR",
+    };
 
     public async Task Connect(CancellationToken cancellation)
     {
@@ -65,7 +82,7 @@ public sealed class QuantumModelTunnel : IDisposable
             if (error is SshException or SocketException)
             {
                 string reason = error is SocketException socket ? socket.SocketErrorCode.ToString() : error.GetType().Name;
-                throw new RuntimeStartupException(StartupFailureKind.Network, $"无法建立盒子 SSH 连接（{endpoint}，{reason}）。请确认电脑和盒子连接同一 Wi-Fi，且网络允许设备互访；如果使用代理，请检查局域网直连设置。");
+                throw new RuntimeStartupException(StartupFailureKind.Network, $"无法建立盒子 SSH 连接（{endpoint}，{reason}）。请确认电脑和盒子连接同一 Wi-Fi，且网络允许设备互访；如果使用代理，请检查局域网直连设置。", error);
             }
             throw;
         }

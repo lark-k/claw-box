@@ -11,7 +11,23 @@ const segmentSize = 5 * 1024 * 1024
 export const desktopQueueBytes = 4 * segmentSize
 export const desktopQueueAge = 7 * 86400_000
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const operations = new Set(['discover', 'pair-wired', 'pair-wireless', 'reconnect', 'disconnect', 'ota-start', 'ota-status'])
+const operations = new Set(['discover', 'pair-wired', 'pair-wireless', 'reconnect', 'disconnect', 'ota-start', 'ota-status',
+  'models', 'verify-model', 'ssh-tunnel'])
+const failureCodes = new Set(['TIMEOUT', 'TRANSPORT', 'CONNECTION_DROPPED', 'CONNECTION_REFUSED', 'STREAM_CLOSED',
+  'SERVER', 'EMPTY_RESPONSE', 'HTTP_STATUS', 'INVALID_RESPONSE', 'EMPTY_CATALOG', 'AUTHENTICATION', 'HOST_KEY',
+  'NO_ELIGIBLE_MODEL'])
+const modelPhases = new Set(['catalog', 'response_headers', 'stream', 'route'])
+const tunnelReasons = new Set(['TIMEOUT', 'CONNECTION_REFUSED', 'SOCKET_RESET', 'NETWORK_UNREACHABLE', 'SSH_PEER_CLOSED',
+  'SSH_PROTOCOL_ERROR', 'SSH_SESSION_ERROR', 'SSH_ERROR', 'FORWARD_STOPPED', 'SSH_STATE_LOST', 'USER_DISCONNECT'])
+
+export function modelDiagnosticAttributes(code: unknown, httpStatus: unknown, phase?: unknown) {
+  const attributes: Record<string, string | number> = {}
+  if (typeof code === 'string' && failureCodes.has(code)) attributes.code = code
+  if (typeof httpStatus === 'number' && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599)
+    attributes.httpStatus = httpStatus
+  if (typeof phase === 'string' && modelPhases.has(phase)) attributes.phase = phase
+  return attributes
+}
 type Metadata = { pairingId?: string; operationId?: string }
 type Status = { lastSuccess?: number; failure?: string; outage?: number; outageDrops?: number; dropped: number; pending?: number }
 type RecordLine = { line: string; end: number }
@@ -90,8 +106,15 @@ export class QuantumDiagnostics {
     this.enqueue(event, severity, attributes, ids, new Date().toISOString())
   }
 
-  private enqueue(event: string, severity: string, attributes: Record<string, string | number>, ids: Metadata, occurredAt: string) {
-    if (this.pendingWrites >= 512) {
+  recordLifecycle(event: string, attributes: Record<string, string | number>, ids: Metadata, severity: 'info' | 'warning' = 'info') {
+    // Capture lifecycle records before the first policy arrives. A current receiver policy still applies.
+    if (this.stopped || (performance.now() < this.policy.expiry && this.policy.level > levels.indexOf(severity))) return
+    this.enqueue(event, severity, attributes, ids, new Date().toISOString(), true)
+  }
+
+  private enqueue(event: string, severity: string, attributes: Record<string, string | number>, ids: Metadata, occurredAt: string,
+    immediate = false) {
+    if (!immediate && this.pendingWrites >= 512) {
       this.drop(1)
       return
     }
@@ -106,30 +129,43 @@ export class QuantumDiagnostics {
       this.drop(1)
       return
     }
-    ++this.pendingWrites
-    setImmediate(() => {
-      --this.pendingWrites
+    const persist = () => {
       if (this.stopped) return
       try {
         if (!this.active || statSync(join(this.dir, this.active)).size + bytes > segmentSize) {
           this.active = String(Date.now()).padStart(16, '0') + '-' + randomUUID() + '.jsonl'
         }
-        appendFileSync(join(this.dir, this.active), line, { mode: 0o600 })
+        appendFileSync(join(this.dir, this.active), line, { mode: 0o600, flush: immediate })
         ++this.queuedSinceSend
         this.bytesSinceSend += bytes
         this.prune()
         this.schedule(severity === 'error' || severity === 'critical'
           || this.queuedSinceSend >= 100 || this.bytesSinceSend >= maxBody - 1024 ? 0 : 30_000)
       } catch { this.fail('local_storage') }
-    })
+    }
+    if (immediate) persist()
+    else {
+      ++this.pendingWrites
+      setImmediate(() => { --this.pendingWrites; persist() })
+    }
   }
 
   companion(value: unknown) {
     if (typeof value !== 'object' || !value) return
-    const { operation, outcome, pairingId } = value as Record<string, unknown>
+    const { operation, outcome, pairingId, operationId, code, httpStatus, reason } = value as Record<string, unknown>
     if (typeof operation !== 'string' || !operations.has(operation) || !['ok', 'failed', 'timeout'].includes(String(outcome))) return
-    this.record('desktop.companion.operation', outcome === 'ok' ? 'info' : 'warning',
-      { operation, outcome: String(outcome) }, typeof pairingId === 'string' ? { pairingId } : {})
+    const ids = { pairingId: typeof pairingId === 'string' ? pairingId : undefined,
+      operationId: typeof operationId === 'string' ? operationId : undefined }
+    const attrs = modelDiagnosticAttributes(code, httpStatus)
+    if (operation === 'ssh-tunnel') {
+      if (typeof reason === 'string' && tunnelReasons.has(reason)) attrs.reason = reason
+      if (outcome === 'failed') this.recordLifecycle('desktop.tunnel.dropped', attrs, ids, 'warning')
+      else if (outcome === 'ok' && reason === 'USER_DISCONNECT')
+        this.recordLifecycle('desktop.tunnel.closed', attrs, ids)
+      return
+    }
+    this.record(code === 'EMPTY_CATALOG' && operation === 'models' ? 'desktop.model.unavailable' : 'desktop.companion.operation',
+      outcome === 'ok' ? 'info' : 'warning', { operation, outcome: String(outcome), ...attrs }, ids)
   }
 
   close() {

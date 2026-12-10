@@ -2,7 +2,8 @@ namespace ClawBox.Desktop.Services;
 
 public enum StartupFailureKind { Unknown, RemoteForward, Network, LocalPort, Authentication, HostKey, ExecutorState }
 
-public sealed class RuntimeStartupException(StartupFailureKind kind, string message) : InvalidOperationException(message)
+public sealed class RuntimeStartupException(StartupFailureKind kind, string message, Exception? innerException = null)
+    : InvalidOperationException(message, innerException)
 {
     public StartupFailureKind Kind { get; } = kind;
 }

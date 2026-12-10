@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
-import { QuantumDiagnostics } from '../../src/Quantum.Brand/quantum-diagnostics.ts'
+import { modelDiagnosticAttributes, QuantumDiagnostics } from '../../src/Quantum.Brand/quantum-diagnostics.ts'
+import { boxModelFailure } from '../../src/Quantum.Brand/box-model-failure.ts'
 import { DesktopDiagnosticsSession } from '../../src/Quantum.Brand/quantum-diagnostics-session.ts'
 import { QuantumBoxRouter } from '../../src/Quantum.Brand/box-routing.ts'
 import { boxAutomaticRoute } from '../../src/Quantum.Brand/box-routing-policy.ts'
@@ -20,6 +21,17 @@ async function until(predicate) {
 }
 
 const diagnosticEndpoint = 'https://diagnostics.example/api/v1/diagnostics/logs'
+
+test('box failures keep distinct categories and diagnostics retain only expected values', () => {
+  const provider = 'quantum-box-device'
+  assert.equal(boxModelFailure('STREAM_CLOSED', undefined, provider), 'boxFailure.streamClosed')
+  assert.equal(boxModelFailure('TIMEOUT', undefined, provider), 'boxFailure.timeout')
+  assert.equal(boxModelFailure('TRANSPORT', undefined, provider), 'boxFailure.transport')
+  assert.deepEqual(modelDiagnosticAttributes('HTTP_STATUS', 502, 'response_headers'),
+    { code: 'HTTP_STATUS', httpStatus: 502, phase: 'response_headers' })
+  assert.deepEqual(modelDiagnosticAttributes('raw exception detail', 1, 'raw request detail'), {})
+})
+
 const protectFixture = {
   encrypt: text => Buffer.from(text).toString('base64'),
   decrypt: text => Buffer.from(text, 'base64').toString(),
@@ -33,6 +45,37 @@ const boxCredential = id => ({
 })
 const warningPolicy = () => Response.json({
   policy: { minimumSeverity: 'warning', validForSeconds: 900, pollAfterSeconds: 300 },
+})
+
+test('offline diagnostics preserve a connection, its drop, and a normal desktop shutdown', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'quantum-desktop-lifecycle-'))
+  t.after(() => rm(path, { recursive: true, force: true }))
+  const session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture, async () => {
+    throw new Error('Offline')
+  })
+  const pairingId = randomUUID()
+  const paired = { ...pairedBox('A'), pairingId }
+  session.connected(paired)
+  session.connected(paired)
+  session.current().companion({ operation: 'ssh-tunnel', outcome: 'failed', pairingId,
+    code: 'CONNECTION_DROPPED', reason: 'SOCKET_RESET' })
+  session.connected({ connected: false })
+  session.connected({ ...paired, localPort: paired.localPort + 1 })
+  session.shutdown()
+  const spool = join(path, 'spool')
+  const events = []
+  for (const key of await readdir(spool)) {
+    const directory = join(spool, key)
+    for (const segment of (await readdir(directory)).filter(name => name.endsWith('.jsonl'))) {
+      events.push(...(await readFile(join(directory, segment), 'utf8')).trim().split('\n').map(line => JSON.parse(line)))
+    }
+  }
+  assert.deepEqual(events.map(event => event.eventName), [
+    'desktop.tunnel.connected', 'desktop.tunnel.dropped', 'desktop.tunnel.connected', 'desktop.shutdown',
+  ])
+  assert.ok(events.every(event => event.pairingId === pairingId))
+  assert.deepEqual(events[1].attributes, { code: 'CONNECTION_DROPPED', reason: 'SOCKET_RESET' })
+  assert.deepEqual(events[3].attributes, { reason: 'APP_QUIT', activeTunnel: 1 })
 })
 
 test('pairing adopts the initial queue and the cached box credential works after an offline restart', async t => {
@@ -108,13 +151,14 @@ test('a late credential reply cannot cross box queues and a rejected token is fe
     session.connected(pairedBox('B', 12347))
     await until(() => requests.some(request => request.token === 'Bearer box-upload-fixture-B-2' && request.events.length))
     const [firstB, secondB] = requests.filter(request => request.serialNumber === 'BOX-B' && request.events.length)
-    assert.equal(firstB.events[0].eventId, secondB.events[0].eventId)
-    assert.equal(secondB.events[0].eventName, 'desktop.model.stream_failed')
+    const streamFailure = request => request.events.find(event => event.eventName === 'desktop.model.stream_failed')
+    assert.ok(streamFailure(firstB))
+    assert.equal(streamFailure(firstB).eventId, streamFailure(secondB)?.eventId)
 
     session.connected(pairedBox('A'))
     await until(() => requests.some(request => request.serialNumber === 'BOX-A' && request.events.length))
     const a = requests.find(request => request.serialNumber === 'BOX-A' && request.events.length)
-    assert.equal(a.events[0].eventName, 'desktop.update.failed')
+    assert.ok(a.events.some(event => event.eventName === 'desktop.update.failed'))
   } finally {
     session.close()
   }
@@ -181,7 +225,7 @@ test('an upgraded desktop drains its legacy queue without attributing new events
     const delegated = sent.find(request => request.body.serialNumber && request.body.events.length)
     assert.equal(delegated.body.desktopInstallationId, sourceId)
     assert.equal(delegated.body.serialNumber, 'BOX-A')
-    assert.deepEqual(delegated.body.events.map(event => event.eventName), ['desktop.model.stream_failed'])
+    assert.deepEqual(delegated.body.events.map(event => event.eventName), ['desktop.model.stream_failed', 'desktop.tunnel.connected'])
   } finally {
     session.close()
   }

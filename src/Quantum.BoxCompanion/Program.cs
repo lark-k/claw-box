@@ -1,14 +1,19 @@
 using System.IO;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Text.Json;
 using ClawBox.Desktop.Services;
+using Renci.SshNet.Common;
 
 // The parent application owns stdin and stdout. This process never listens on a socket.
 using QuantumBoxConnection box = new();
+bool wasConnected = false;
 while (await Console.In.ReadLineAsync() is string line)
 {
     if (line.Length > 32768) break;
     string? id = null;
     string? operation = null;
+    Guid? operationId = null;
     try
     {
         using JsonDocument message = JsonDocument.Parse(line);
@@ -17,6 +22,9 @@ while (await Console.In.ReadLineAsync() is string line)
         if (id is null || id.Length is < 1 or > 64) throw new ArgumentException();
         string op = request.GetProperty("op").GetString() ?? "";
         operation = op;
+        var before = box.GetStatus();
+        ObserveLoss(before);
+        if (op is "models" or "verify-model") operationId = Guid.NewGuid();
         using CancellationTokenSource timeout = new(TimeSpan.FromMinutes(3));
         object result = op switch
         {
@@ -24,8 +32,8 @@ while (await Console.In.ReadLineAsync() is string line)
             "ota-release" => await box.UpdateRequest("release", "", timeout.Token),
             "ota-status" => await box.UpdateRequest("status", "", timeout.Token, Text(request, "boxIdentity")),
             "ota-start" => await box.UpdateRequest("start", Text(request, "target"), timeout.Token, Text(request, "boxIdentity")),
-            "models" => await box.ListModels(timeout.Token),
-            "verify-model" => await box.VerifyModel(Text(request, "model"), timeout.Token),
+            "models" => await box.ListModels(timeout.Token, operationId),
+            "verify-model" => await box.VerifyModel(Text(request, "model"), timeout.Token, operationId),
             "reconnect" => Describe(await box.Reconnect(timeout.Token)),
             "disconnect" => Disconnect(box),
             "discover" => (await BluetoothNetwork.Discover(timeout.Token)).Select(d => new { address = d.Address.ToString(), name = d.Name, signal = d.Signal }).ToArray(),
@@ -35,7 +43,16 @@ while (await Console.In.ReadLineAsync() is string line)
             _ => throw new ArgumentException("不支持该连接操作。"),
         };
         await Console.Out.WriteLineAsync(JsonSerializer.Serialize(new { id, ok = true, result }));
-        Diagnostic(operation, "ok", box.GetStatus().PairingId);
+        var status = box.GetStatus();
+        if (operation == "disconnect" && before.Connected)
+        {
+            Diagnostic("ssh-tunnel", "ok", before.PairingId, reason: "USER_DISCONNECT");
+            wasConnected = false;
+        }
+        else ObserveLoss(status);
+        if (operation != "models" || result is string[] { Length: 0 })
+            Diagnostic(operation, operation == "models" ? "failed" : "ok", status.PairingId, operationId,
+                code: operation == "models" ? "EMPTY_CATALOG" : null);
     }
     catch (Exception error) when (error is not OutOfMemoryException)
     {
@@ -54,14 +71,44 @@ while (await Console.In.ReadLineAsync() is string line)
             _ => "连接未完成，请检查盒子、密码和网络后重试。",
         };
         await Console.Out.WriteLineAsync(JsonSerializer.Serialize(new { id, ok = false, error = message }));
-        Diagnostic(operation, error is OperationCanceledException ? "timeout" : "failed", box.GetStatus().PairingId);
+        Exception cause = error is RuntimeStartupException { InnerException: Exception inner } ? inner : error;
+        var http = cause as HttpRequestException;
+        string? code = cause switch
+        {
+            OperationCanceledException or SshOperationTimeoutException or SocketException { SocketErrorCode: SocketError.TimedOut } => "TIMEOUT",
+            SocketException { SocketErrorCode: SocketError.ConnectionRefused } => "CONNECTION_REFUSED",
+            HttpRequestException { StatusCode: not null } => "HTTP_STATUS",
+            HttpRequestException { InnerException: SocketException { SocketErrorCode: SocketError.ConnectionRefused } } => "CONNECTION_REFUSED",
+            HttpRequestException { InnerException: SocketException { SocketErrorCode: SocketError.ConnectionReset or SocketError.ConnectionAborted } } => "CONNECTION_DROPPED",
+            HttpRequestException { HttpRequestError: HttpRequestError.ResponseEnded } => "STREAM_CLOSED",
+            HttpRequestException => "TRANSPORT",
+            EndOfStreamException => "STREAM_CLOSED",
+            JsonException => "INVALID_RESPONSE",
+            RuntimeStartupException { Kind: StartupFailureKind.Authentication } => "AUTHENTICATION",
+            RuntimeStartupException { Kind: StartupFailureKind.HostKey } => "HOST_KEY",
+            RuntimeStartupException { Kind: StartupFailureKind.Network } => "TRANSPORT",
+            _ => error is RuntimeStartupException { Kind: StartupFailureKind.Network } ? "TRANSPORT" : null,
+        };
+        var status = box.GetStatus();
+        ObserveLoss(status);
+        Diagnostic(operation, code == "TIMEOUT" ? "timeout" : "failed", status.PairingId,
+            operationId, code, http?.StatusCode is { } statusCode ? (int)statusCode : null);
     }
 }
 
-static void Diagnostic(string? operation, string outcome, Guid? pairingId)
+void ObserveLoss(QuantumBoxConnection.Status status)
 {
-    if (operation is not ("discover" or "pair-wired" or "pair-wireless" or "reconnect" or "disconnect" or "ota-start" or "ota-status")) return;
-    try { Console.Error.WriteLine(JsonSerializer.Serialize(new { operation, outcome, pairingId })); }
+    if (wasConnected && !status.Connected)
+        Diagnostic("ssh-tunnel", "failed", status.PairingId, code: "CONNECTION_DROPPED", reason: box.TunnelLossReason ?? "SSH_STATE_LOST");
+    wasConnected = status.Connected;
+}
+
+static void Diagnostic(string? operation, string outcome, Guid? pairingId,
+    Guid? operationId = null, string? code = null, int? httpStatus = null, string? reason = null)
+{
+    if (operation is not ("discover" or "pair-wired" or "pair-wireless" or "reconnect" or "disconnect"
+        or "ota-start" or "ota-status" or "models" or "verify-model" or "ssh-tunnel")) return;
+    try { Console.Error.WriteLine(JsonSerializer.Serialize(new { operation, outcome, pairingId, operationId, code, httpStatus, reason })); }
     catch (IOException) { }
 }
 

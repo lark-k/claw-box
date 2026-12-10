@@ -14,6 +14,10 @@ BOX_FAILURE_COPY = {
         '盒子的 AI 服务响应超时，请稍后重试。',
         'The box’s AI service took too long to respond. Please try again shortly.',
     ),
+    'streamClosed': (
+        '盒子的 AI 回复在完成前中断，请重试。',
+        'The box’s AI response ended before it completed. Try again.',
+    ),
     'unavailable': (
         '盒子的 AI 模型暂不可用，请检查盒子连接后重试。',
         'The box’s AI model is temporarily unavailable. Check the box connection and try again.',
