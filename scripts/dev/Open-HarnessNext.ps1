@@ -14,6 +14,7 @@ $owned = $false
 $buildLock = [Threading.Mutex]::new($false, 'Local\QuantumHarnessNextBuild')
 $buildOwned = $false
 $oldToken = $env:QUANTUM_GATEWAY_TOKEN
+$oldPreview = $env:QUANTUM_DESKTOP_PREVIEW
 try {
     if (-not $CheckOnly) {
         try { $buildOwned = $buildLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $buildOwned = $true }
@@ -60,13 +61,16 @@ try {
     $port = [int]$Matches[1]
     $env:QUANTUM_GATEWAY_TOKEN = $settings.token
     # The owned gateway uses a fresh port. Refresh only this provider's URL in the preview profile.
-    $patch = Join-Path $state 'harness/profiles/desktop/cordis.patch.yml'
+    $patch = Join-Path $state 'preview-harness/profiles/desktop/cordis.patch.yml'
     if (Test-Path -LiteralPath $patch) {
         & node (Join-Path $PSScriptRoot 'Update-HarnessProfile.mjs') $patch $port
         if ($LASTEXITCODE -ne 0) { throw 'Could not update the upstream YAML model profile. Existing settings were retained.' }
+    } elseif (Test-Path -LiteralPath $packaged) {
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'Start-HarnessNext.ps1') -Surface Desktop -Model $settings.model -GatewayPort $port -DisableThinking -ConfigureOnly
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the packaged preview profile.' }
     }
     if (Test-Path -LiteralPath $packaged) {
-        $env:DSH_HOME = Join-Path $state 'harness'
+        $env:QUANTUM_DESKTOP_PREVIEW = '1'
         $instance = Start-Process -FilePath $packaged -ArgumentList @('--user-data-dir="' + (Join-Path $state 'electron') + '"', '--remote-debugging-port=9222') -PassThru
         $instance.WaitForExit()
         if ($instance.ExitCode -ne 0) { throw 'Quantum Harness exited unexpectedly. See its private application logs.' }
@@ -86,6 +90,7 @@ try {
         $gateway.Dispose()
     }
     $env:QUANTUM_GATEWAY_TOKEN = $oldToken
+    $env:QUANTUM_DESKTOP_PREVIEW = $oldPreview
     if ($owned) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
     if ($buildOwned) { $buildLock.ReleaseMutex() }

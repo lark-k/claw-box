@@ -51,6 +51,8 @@ connection loss. SSH state changes are correlated by pairing and time. Look for
 `desktop.shutdown`. A drop can include the SSH or socket reason if the library
 reported one. `SSH_STATE_LOST` means the desktop observed the state change without
 receiving a specific cause. Desktop model events include the request phase and error category.
+`desktop.model.registration_failed` is a `warning` from Step 3 when the desktop settings write fails. Its attributes include `operation: register-provider`, `outcome: failed`, the allowlisted settings `code` (or `UNKNOWN`), and a fixed `reason`. `PROVIDER_NOT_CONFIGURABLE` means the settings service could not edit `llm-pi-ai`. `SETTINGS_REJECTED` means the settings call returned another failure. `SETTINGS_CALL_FAILED` means the call threw. Use `pairingId` for the connection and `operationId` for the registration attempt. The event contains no settings payload, raw exception, or credential.
+
 Look for `desktop.model.unavailable` and `box.gateway.model_unavailable` for catalog
 and routing failures.
 On the box, `box.gateway.stream_failed` distinguishes `upstream_read` from

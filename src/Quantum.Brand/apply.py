@@ -222,8 +222,15 @@ def apply():
     main = 'apps/desktop/src/main.ts'
     def native_identity(text):
         text = product_text(text).replace("import { installFileActions }", "import { existsSync } from 'node:fs'\nimport { QuantumCompanion } from './quantum-companion.ts'\nimport { QuantumOta } from './quantum-ota.ts'\nimport { startDesktopDiagnostics } from './quantum-diagnostics-desktop.ts'\nimport { installFileActions }", 1)
+        text = replace_exact(text, "import { resolveDesktopPaths }", "import { quantumDesktopHome } from './quantum-desktop-home.ts'\nimport { resolveDesktopPaths }")
         text = text.replace('let focusPrimaryWindow =',
-                            "app.setName('Quantum Harness')\nif (process.platform === 'win32') app.setAppUserModelId('com.quantum.harness.next')\n\nlet focusPrimaryWindow =", 1)
+                            """app.setName('Quantum Harness')
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.quantum.harness.next')
+  if (app.isPackaged) Object.assign(process.env, quantumDesktopHome(process.env.LOCALAPPDATA, process.env.QUANTUM_DESKTOP_PREVIEW === '1'))
+}
+
+let focusPrimaryWindow =""", 1)
         text = text.replace('    width: 1280,', "    title: 'Quantum Harness',\n    icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon-windows.png'),\n    width: 1280,", 1)
         text = text.replace('stopAccount = accountBackend.watch(', "if (process.env.DSH_CLIENT_BUILD_PROFILE !== 'quantum') stopAccount = accountBackend.watch(", 1)
         text = text.replace('needsWelcome(', "quantumNeedsWelcome(")
@@ -239,6 +246,11 @@ def apply():
     const quantumBox = new QuantumCompanion(quantumOtaRelease, diagnostics.companion)
     const quantumOta = new QuantumOta(quantumBox, () => mainWindow, version => prepareUpdateRestart(version, true),
       message => { diagnostics.updateFailed(); publishUpdate({ phase: 'error', failedOperation: 'install', message }) })
+    ipcMain.handle('quantum-box:provider-registration', (event, report: unknown) => {
+      assertDesktopSender(event, ['app'])
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return
+      diagnostics.providerRegistration(report)
+    })
     ipcMain.handle('quantum-box:call', (event, request: unknown) => {
       assertDesktopSender(event, ['app'])
       if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) throw new Error('Rejected box command')
@@ -303,7 +315,8 @@ def apply():
     # Compose from the same baseline; the prior product-only pass is an accepted intermediate.
     edit(main, native_identity)
     publish('apps/desktop/src/quantum-companion.ts', (Path(__file__).parent / 'quantum-companion.ts').read_bytes())
-    for source in ('quantum-diagnostics.ts', 'quantum-diagnostics-desktop.ts', 'quantum-diagnostics-session.ts'):
+    for source in ('quantum-desktop-home.ts', 'quantum-diagnostics.ts', 'quantum-diagnostics-desktop.ts',
+                   'quantum-diagnostics-session.ts', 'quantum-provider-registration.ts'):
         publish(f'apps/desktop/src/{source}', (Path(__file__).parent / source).read_bytes())
     publish('apps/desktop/src/quantum-ota.ts', (Path(__file__).parent / 'quantum-ota.ts').read_bytes())
     publish('apps/desktop/tests/quantum-ota.spec.ts', (Path(__file__).parent / 'quantum-ota.spec.ts').read_bytes())
@@ -318,7 +331,34 @@ def apply():
     ))
     edit('apps/desktop/src/preload-app.ts', lambda text: text.replace(
         "  contextBridge.exposeInMainWorld('dshOnboarding', {",
-        "  if (process.isMainFrame) contextBridge.exposeInMainWorld('quantumBox', { ota: true, call: (request: unknown) => ipcRenderer.invoke('quantum-box:call', request) as Promise<unknown> })\n  contextBridge.exposeInMainWorld('dshOnboarding', {", 1))
+        """  if (process.isMainFrame) contextBridge.exposeInMainWorld('quantumBox', {
+    ota: true,
+    call: (request: unknown) => ipcRenderer.invoke('quantum-box:call', request) as Promise<unknown>,
+    providerRegistration: (report: unknown) => ipcRenderer.invoke('quantum-box:provider-registration', report) as Promise<unknown>,
+  })
+  contextBridge.exposeInMainWorld('dshOnboarding', {""", 1))
+    edit('apps/desktop/scripts/prepare-cli.ts', lambda text: replace_exact(
+        text, "'dsh.cmd'", "'quantum-harness.cmd'"))
+    edit('apps/desktop/tests/runtime-preparation.spec.ts', lambda text: replace_exact(
+        text, "windows ? 'dsh.cmd' : 'dsh'", "windows ? 'quantum-harness.cmd' : 'dsh'"))
+    publish('apps/desktop/cli/quantum-harness.cmd', (Path(__file__).parent / 'quantum-harness.cmd').read_bytes())
+    edit('apps/desktop/src/command-management.ts', lambda text: replace_exact(
+        text, "'dsh.cmd'", "'quantum-harness.cmd'"))
+    edit('apps/desktop/scripts/command-path.ps1', lambda text: text
+         .replace("'dsh.cmd'", "'quantum-harness.cmd'")
+         .replace("('dsh' + $extension)", "('quantum-harness' + $extension)")
+         .replace('Software\\DeepSeekHarness\\Command', 'Software\\QuantumHarness\\Command'))
+    edit('apps/desktop/tests/fixtures/command-path.ps1', lambda text: re.sub(
+        r"'dsh\.(cmd|exe|ps1)'", r"'quantum-harness.\1'", text))
+    edit('apps/desktop/tests/cli-launcher.spec.ts', lambda text: text
+         .replace("['DeepSeek Harness.exe']", "['Quantum Harness.exe']")
+         .replace("? 'dsh.cmd'", "? 'quantum-harness.cmd'")
+         .replace("cwd: root, env: { ...process.env, DSH_CLI_TEST_VALUE: 'kept' }, stdio: 'pipe', windowsVerbatimArguments: true,",
+                  "cwd: root, env: { ...process.env, LOCALAPPDATA: root, DSH_HOME: join(root, 'official'), DSH_AGENTS_HOME: join(root, 'official-agents'), DSH_CLI_TEST_VALUE: 'kept' }, stdio: 'pipe', windowsVerbatimArguments: true,")
+         .replace('nodeMode: process.env.ELECTRON_RUN_AS_NODE, input:',
+                  "nodeMode: process.env.ELECTRON_RUN_AS_NODE, home: process.platform === 'win32' ? process.env.DSH_HOME : undefined, agents: process.platform === 'win32' ? process.env.DSH_AGENTS_HOME : undefined, input:")
+         .replace("nodeMode: '1', input: input.toString('hex') })",
+                  "nodeMode: '1', input: input.toString('hex'), ...process.platform === 'win32' ? { home: join(f.root, 'QuantumHarnessNext', 'installed-harness'), agents: join(f.root, 'QuantumHarnessNext', 'installed-harness', 'agents') } : {} })"))
     edit('apps/desktop/tsdown.config.ts', lambda text: text.replace(
         "const clientVersionDefine = {", "const clientVersionDefine = { 'process.env.DSH_CLIENT_BUILD_PROFILE': JSON.stringify(clientEnvironment.DSH_CLIENT_BUILD_PROFILE),"))
     publish('apps/desktop/src/runtime-path.ts', (Path(__file__).parent / 'runtime-path.ts').read_bytes())
@@ -644,6 +684,7 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
         ('QuantumBox.tsx', 'src/client/QuantumBox.tsx'),
         ('QuantumBox.module.css', 'src/client/QuantumBox.module.css'),
         ('quantum-box-apply.ts', 'src/client/quantum-box-apply.ts'),
+        ('quantum-provider-registration.ts', 'src/client/quantum-provider-registration.ts'),
         ('quantum-box.client.spec.tsx', 'tests/quantum-box.client.spec.tsx'),
     ):
         publish(account + destination, (Path(__file__).parent / source).read_bytes())

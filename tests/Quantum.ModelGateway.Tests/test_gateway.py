@@ -273,7 +273,7 @@ class LauncherTests(unittest.TestCase):
             command = ['pwsh', '-NoProfile', '-File', str(repo / 'scripts/dev/Start-HarnessNext.ps1'),
                        '-Model', 'test-model', '-ConfigureOnly']
             subprocess.run(command, env=env, check=True, capture_output=True)
-            path = Path(state) / 'QuantumHarnessNext/harness/profiles/web/cordis.patch.yml'
+            path = Path(state) / 'QuantumHarnessNext/preview-harness/profiles/web/cordis.patch.yml'
             data = path.read_text(encoding='utf-8-sig')
             rows = json.loads(data)
             self.assertIsInstance(rows, list)

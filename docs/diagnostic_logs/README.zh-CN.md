@@ -44,6 +44,8 @@ Quantum Harness 和 ClawBox 上报结构化日志，用于排查盒子连接、�
 
 ## 添加日志事件
 
+第 3 步写入桌面模型提供方设置失败时，会记录 `warning` 级别的 `desktop.model.registration_failed`。`attributes` 包含 `operation: register-provider`、`outcome: failed`、设置错误码 `code` 和固定原因 `reason`。`PROVIDER_NOT_CONFIGURABLE` 表示无法编辑 `llm-pi-ai`，`SETTINGS_REJECTED` 表示设置调用返回了其他失败，`SETTINGS_CALL_FAILED` 表示调用抛出了异常。`pairingId` 标识配对，`operationId` 标识本次注册尝试。事件不包含设置内容、原始异常或凭据。
+
 使用 API 契约中的事件名称和属性。新增事件时，同步更新客户端允许列表和契约。日志中避免包含凭据、Wi-Fi 密码、提示词和原始异常文本。
 
 ```ts

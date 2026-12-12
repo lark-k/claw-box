@@ -16,11 +16,12 @@ const ready: ConfigFormSnapshot<BoxSettings> = { status: 'ready', value: {}, bas
 
 function connection(bridge: (request: Record<string, unknown>) => Promise<unknown>) {
   const call = vi.fn(bridge)
-  vi.stubGlobal('quantumBox', { call })
+  const providerRegistration = vi.fn(async (_report: unknown) => {})
+  vi.stubGlobal('quantumBox', { call, providerRegistration })
   const effect = vi.fn()
   let models: { id: string }[] = []
   let selection = { provider: '', model: '' }
-  const mutate = vi.fn(async (section: string, operations: unknown) => {
+  const mutate = vi.fn(async (section: string, operations: unknown): Promise<{ ok: boolean; error?: { code: string; message: string } }> => {
     const ops = operations as { op: 'set' | 'unset'; path: string[]; value?: unknown }[]
     if (section === 'llm-pi-ai') {
       models = (ops[0]?.value as { models?: typeof models } | undefined)?.models ?? []
@@ -47,8 +48,57 @@ function connection(bridge: (request: Record<string, unknown>) => Promise<unknow
   const inject = ctx.slots.inject.mock.calls.find(([name]) => name === 'settings.launcher')![1]
   const { call: request } = inject().inject() as Required<BoxInjected>
   const stop = effect.mock.calls[1]![0]()
-  return { call, request, mutate, modelCatalog, unsetCredential, stop }
+  return { call, request, mutate, modelCatalog, unsetCredential, providerRegistration, stop }
 }
+
+it('reports each failed provider write once and continues after a successful retry', async () => {
+  const pairingId = '34463c4b-3e75-4296-b12d-c6bd60f28da4'
+  let dropDuringCatalog: (() => void) | undefined
+  const { call, request, mutate, providerRegistration, stop } = connection(async ({ op }) => {
+    if (op === 'models') {
+      dropDuringCatalog?.()
+      return ['box::model']
+    }
+    if (op === 'verify-model') return true
+    return { connected: true, localPort: 12345, token: 'gateway-token', pairingId }
+  })
+  try {
+    await request({ op: 'pair-wireless' })
+    providerRegistration.mockClear()
+    const boundAttempts = new Set<unknown>()
+    let tunnelLive = true
+    providerRegistration.mockImplementation(async (value) => {
+      const report = value as { phase: string; operationId: string }
+      if (report.phase === 'started' && tunnelLive) boundAttempts.add(report.operationId)
+      if (report.phase === 'finished') expect(boundAttempts.delete(report.operationId)).toBe(true)
+    })
+    dropDuringCatalog = () => {
+      expect(boundAttempts.size).toBe(1)
+      tunnelLive = false
+    }
+    mutate.mockResolvedValueOnce({ ok: false, error: { code: 'settings/rejected',
+      message: 'Plugin entry "llm-pi-ai" is no longer configurable' } })
+    mutate.mockRejectedValueOnce(new Error('private settings payload'))
+    await expect(request({ op: 'prepare-models' })).rejects.toThrow()
+    dropDuringCatalog = undefined
+    tunnelLive = true
+    await expect(request({ op: 'prepare-models' })).rejects.toThrow()
+    expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ op: 'verify-model' }))
+    await expect(request({ op: 'prepare-models' })).resolves.toMatchObject({ modelReady: true })
+    const reports = providerRegistration.mock.calls.map(([report]) => report as { phase: string; operationId: string })
+    const [first, second, third] = reports.filter(report => report.phase === 'started').map(report => report.operationId)
+    expect(new Set([first, second, third]).size).toBe(3)
+    expect(reports).toEqual([
+      { phase: 'started', operationId: first, pairingId, port: 12345 },
+      { phase: 'finished', operationId: first, code: 'settings/rejected', reason: 'PROVIDER_NOT_CONFIGURABLE' },
+      { phase: 'started', operationId: second, pairingId, port: 12345 },
+      { phase: 'finished', operationId: second, code: 'UNKNOWN', reason: 'SETTINGS_CALL_FAILED' },
+      { phase: 'started', operationId: third, pairingId, port: 12345 },
+      { phase: 'finished', operationId: third },
+    ])
+    expect(boundAttempts.size).toBe(0)
+  } finally { stop() }
+})
 
 it.each(['error', 'dropped during activation'])('restores the tunnel without rewriting the same model after %s', async failure => {
   vi.useFakeTimers()
