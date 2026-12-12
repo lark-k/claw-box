@@ -12,13 +12,6 @@ RK3568 盒子承担智能体规划与任务管理，远程 Qwen 模型生成工�
 
 当前 Windows x64 测试安装包由 `scripts/release/Publish-HarnessNext.ps1` 构建，本地输出位于 `artifacts/releases/harness-next/`。安装包不会提交到 Git；在本地安装后从开始菜单启动 Quantum Harness。构建与连接盒子的说明见[新方案开发指南](docs/development/harness-next.md)。
 
-> [!IMPORTANT]
-> **Windows CLI 升级必读。** 旧版 Quantum Harness 和官方 DeepSeek Harness 都使用 `dsh` 作为命令名。两者的启动器同时出现在 `PATH` 中时，Windows 会使用最先找到的启动器，原本用于启动 Quantum 的脚本可能因此启动官方 DeepSeek Harness，并读取其配置。
->
-> - [ ] **TODO（CLI 升级）**：将原来用 `dsh` 启动 Quantum 的脚本改为调用 Quantum 安装目录中的 `resources/runtime/cli/bin/quantum-harness.cmd`。官方 DeepSeek Harness 继续使用 `dsh`。通过开始菜单启动桌面应用的用户无需调整。
->
-> 用 `where.exe dsh` 查看 Windows 找到的启动器及其路径。如果提示“用提供的模式无法找到文件”，说明当前目录和 `PATH` 中找不到 `dsh`。桌面应用仍可通过开始菜单启动。
-
 原 WPF 方案仍保留源码用于开发与回退；相关说明见[连接引导](docs/development/connection-guide.md)及[安装与卸载](docs/development/desktop-installer.md)。
 
 要求：Windows 11、PowerShell 7.4+、.NET SDK（版本见 `global.json`）。DOCX 操作不依赖安装 Microsoft Word。
