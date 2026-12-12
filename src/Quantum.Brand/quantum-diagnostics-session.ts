@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { desktopQueueAge, desktopQueueBytes, QuantumDiagnostics, type BoxUploadCredential } from './quantum-diagnostics.ts'
+import { providerRegistrationAttributes } from './quantum-provider-registration.ts'
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const boxKey = /^[a-f0-9]{64}$/
@@ -47,6 +48,8 @@ export class DesktopDiagnosticsSession {
   private readonly cache: string
   private selection: Selection = {}
   private connection: Connection | undefined
+  // The renderer serializes provider writes. Keep the attempt's destination even if the tunnel closes.
+  private providerAttempt?: { operationId: string; key: string; pairingId: string | undefined } | undefined
   private request: Connection | undefined
   private retryAt = 0
   private failures = 0
@@ -250,12 +253,33 @@ export class DesktopDiagnosticsSession {
   current() { return this.workers.get(this.selection.last ?? 'unassigned') }
   pairing() { return this.connection }
 
+  providerRegistration(value: unknown) {
+    if (this.closed || typeof value !== 'object' || value === null) return
+    const { phase, code, reason, operationId, pairingId, port } = value as Record<string, unknown>
+    if (typeof operationId !== 'string' || !uuid.test(operationId)) return
+    if (phase === 'started') {
+      const connection = this.connection
+      if (connection && port === connection.port && pairingId === connection.id && this.workers.has(connection.key)) {
+        this.providerAttempt = { operationId, key: connection.key, pairingId: connection.id }
+      }
+      return
+    }
+    const attempt = this.providerAttempt
+    if (phase !== 'finished' || attempt?.operationId !== operationId) return
+    this.providerAttempt = undefined
+    const attributes = providerRegistrationAttributes(code, reason)
+    if (!attributes || this.disabled()) return
+    this.worker(attempt.key).record('desktop.model.registration_failed', 'warning', attributes,
+      { operationId, pairingId: attempt.pairingId })
+  }
+
   private queued(key: string) {
     const path = this.directory(key)
     return existsSync(path) && readdirSync(path).some(name => name.endsWith('.jsonl'))
   }
 
   private stopWorkers() {
+    this.providerAttempt = undefined
     for (const worker of this.workers.values()) worker.close()
     this.workers.clear()
     this.usable.clear()

@@ -83,7 +83,9 @@ python -B -m unittest discover -s tests/Quantum.ModelGateway.Tests -p 'test_*.py
 
 `-DisableThinking` 为支持 chat_template_kwargs 的 Qwen/vLLM 端点在首次配置时声明 enable_thinking=false，与本轮真实模型 smoke 一致；不是所有模型都支持该参数。默认不发送此覆盖。
 
-脚本使用 `%LOCALAPPDATA%/QuantumHarnessNext/harness` 及 `electron` 存储预览状态。UI 使用 Quantum 品牌，保留通用模型配置；首次预览配置将默认模型设为 Quantum Box。Web 默认使用 18893 端口，可用 `-WebPort` 调整；`-NoOpen` 禁止自动打开浏览器。这里不自动迁移旧聊天或更改已安装旧版的配置。
+脚本使用 `%LOCALAPPDATA%/QuantumHarnessNext/preview-harness` 及 `electron` 存储预览状态。UI 使用 Quantum 品牌，保留通用模型配置；首次预览配置将默认模型设为 Quantum Box。Web 默认使用 18893 端口，可用 `-WebPort` 调整；`-NoOpen` 禁止自动打开浏览器。这里不自动迁移旧聊天或更改已安装旧版的配置。
+
+Windows 安装版使用 `%LOCALAPPDATA%/QuantumHarnessNext/installed-harness`，智能体用户配置位于其 `agents` 子目录。首次升级后，Quantum 会初始化自己的 `profiles/desktop`，聊天、凭据、插件和设置也从新目录开始。早期预览版本的数据可能仍在同级的 `harness` 目录。旧共享目录中的数据仍由原有 Harness 使用。Quantum 已有盒子配对、桌面日志队列和更新状态沿用原位置。安装包的 Windows 命令为 `quantum-harness.cmd`，使用同一套 Quantum 数据目录。
 
 ## 维护
 

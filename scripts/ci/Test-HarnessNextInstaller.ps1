@@ -5,7 +5,12 @@ $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $file = (Resolve-Path -LiteralPath $Installer).Path
 $root = Join-Path $repo ('artifacts/installer-smoke/' + [Guid]::NewGuid().ToString('N'))
 $install = Join-Path $root 'app'
+$localAppData = Join-Path $root 'local'
+$harnessHome = Join-Path $localAppData 'QuantumHarnessNext/installed-harness'
+$profilePatch = Join-Path $harnessHome 'profiles/desktop/cordis.patch.yml'
 New-Item -ItemType Directory -Force $root | Out-Null
+New-Item -ItemType Directory -Force (Split-Path $profilePatch -Parent) | Out-Null
+[IO.File]::WriteAllText($profilePatch, "# Installer retention fixture`n[]`n")
 $process = $null
 $shortcuts = @{}
 foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
@@ -23,7 +28,12 @@ try {
     if ((Get-Item -LiteralPath $exe).VersionInfo.ProductName -ne 'Quantum Harness') { throw 'Installed product name is incorrect.' }
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
-    $start.Environment['DSH_HOME'] = Join-Path $root 'harness'
+    $start.Environment['LOCALAPPDATA'] = $localAppData
+    $start.Environment['APPDATA'] = Join-Path $root 'roaming'
+    $start.Environment['DSH_HOME'] = Join-Path $root 'official-home'
+    $start.Environment['DSH_AGENTS_HOME'] = Join-Path $root 'official-agents'
+    $start.Environment['QUANTUM_BOX_COMPANION'] = Join-Path $root 'no-live-companion.exe'
+    $start.Environment.Remove('QUANTUM_DESKTOP_PREVIEW') | Out-Null
     $start.Environment.Remove('QUANTUM_GATEWAY_TOKEN') | Out-Null
     $start.Environment.Remove('DEEPSEEK_API_KEY') | Out-Null
     $start.ArgumentList.Add('--user-data-dir=' + (Join-Path $root 'electron'))
@@ -37,18 +47,20 @@ try {
     if (-not $ready) { throw 'Installed application did not expose its test renderer.' }
     & node (Join-Path $repo 'scripts/dev/Inspect-HarnessBox.mjs') 9223
     if ($LASTEXITCODE -ne 0) { throw 'Installed application UI inspection failed.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $harnessHome 'profiles/desktop/package.json') -PathType Leaf)) {
+        throw 'The installed application did not initialize the disposable Quantum profile.'
+    }
     Write-Output "Installed application startup and Quantum box UI passed: $install"
     $process.Kill($true)
     $process.WaitForExit()
     $retained = @{}
-    foreach ($relative in @('harness/quantum-retention.txt', 'electron/quantum-retention.txt', 'workspace/quantum-retention.txt')) {
+    foreach ($relative in @('local/QuantumHarnessNext/installed-harness/quantum-retention.txt', 'electron/quantum-retention.txt', 'workspace/quantum-retention.txt')) {
         $marker = Join-Path $root $relative
         New-Item -ItemType Directory -Force (Split-Path $marker -Parent) | Out-Null
         [IO.File]::WriteAllText($marker, 'Quantum installer retention fixture')
         $retained[$marker] = (Get-FileHash -LiteralPath $marker).Hash
     }
-    $profilePatch = Join-Path $root 'harness/profiles/desktop/cordis.patch.yml'
-    if (Test-Path -LiteralPath $profilePatch) { $retained[$profilePatch] = (Get-FileHash -LiteralPath $profilePatch).Hash }
+    $retained[$profilePatch] = (Get-FileHash -LiteralPath $profilePatch).Hash
     # Reinstall checks replacement and retention; cross-version migration needs its own version-pair qualification.
     $reinstall = Start-Process -FilePath $file -ArgumentList @('/S') -WindowStyle Hidden -PassThru
     if (-not $reinstall.WaitForExit(180000)) { $reinstall.Kill($true); throw 'Replacement installation timed out.' }

@@ -18,7 +18,8 @@ $actual = & git -C $upstream rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw 'Initialize the pinned submodule: git submodule update --init --recursive' }
 if (-not $env:QUANTUM_GATEWAY_TOKEN) { throw 'Set QUANTUM_GATEWAY_TOKEN to the paired gateway credential (not the server model key).' }
 $state = Join-Path $env:LOCALAPPDATA 'QuantumHarnessNext'
-$env:DSH_HOME = Join-Path $state 'harness'
+$env:DSH_HOME = Join-Path $state 'preview-harness'
+$env:DSH_AGENTS_HOME = Join-Path $env:DSH_HOME 'agents'
 $env:DSH_DESKTOP_USER_DATA_DIR = Join-Path $state 'electron'
 $env:DSH_DESKTOP_OPEN_DEVTOOLS = '0'
 $env:DSH_CLIENT_BUILD_PROFILE = 'quantum'

@@ -11,6 +11,8 @@ import { boxModelFailure } from '../../src/Quantum.Brand/box-model-failure.ts'
 import { DesktopDiagnosticsSession } from '../../src/Quantum.Brand/quantum-diagnostics-session.ts'
 import { QuantumBoxRouter } from '../../src/Quantum.Brand/box-routing.ts'
 import { boxAutomaticRoute } from '../../src/Quantum.Brand/box-routing-policy.ts'
+import { quantumDesktopHome } from '../../src/Quantum.Brand/quantum-desktop-home.ts'
+import { providerRegistrationFailure } from '../../src/Quantum.Brand/quantum-provider-registration.ts'
 
 async function until(predicate) {
   for (let check = 0; check < 250; ++check) {
@@ -45,6 +47,63 @@ const boxCredential = id => ({
 })
 const warningPolicy = () => Response.json({
   policy: { minimumSeverity: 'warning', validForSeconds: 900, pollAfterSeconds: 300 },
+})
+
+test('installed and preview desktop roots keep separate Harness and agent settings', () => {
+  const local = 'C:\\Users\\Fixture\\AppData\\Local'
+  assert.deepEqual(quantumDesktopHome(local, false), {
+    DSH_HOME: local + '\\QuantumHarnessNext\\installed-harness',
+    DSH_AGENTS_HOME: local + '\\QuantumHarnessNext\\installed-harness\\agents',
+  })
+  assert.equal(quantumDesktopHome(local, true).DSH_HOME, local + '\\QuantumHarnessNext\\preview-harness')
+  assert.throws(() => quantumDesktopHome(undefined, false), /application data directory/)
+})
+
+test('registration warnings retain box and attempt IDs after disconnect or box switch', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'quantum-provider-registration-'))
+  t.after(() => rm(path, { recursive: true, force: true }))
+  const events = []
+  const session = new DesktopDiagnosticsSession(path, '1.4.0', protectFixture,
+    async connection => boxCredential(connection.port === 12345 ? 'A' : 'B'),
+    async (_url, options) => {
+      const batch = JSON.parse(options.body)
+      events.push(...batch.events.map(event => ({ ...event, serialNumber: batch.serialNumber })))
+      return warningPolicy()
+    })
+  t.after(() => session.close())
+  const pairingId = randomUUID()
+  const boxA = { ...pairedBox('A'), pairingId }
+  session.connected(boxA)
+  await until(() => events.some(event => event.serialNumber === 'BOX-A'))
+  const first = randomUUID(), second = randomUUID()
+  const matching = { pairingId, port: 12345 }
+  session.providerRegistration({ phase: 'started', ...matching, operationId: first })
+  session.connected({ connected: false })
+  session.providerRegistration({ phase: 'finished', operationId: first,
+    ...providerRegistrationFailure({ code: 'settings/rejected',
+      message: 'Plugin entry "llm-pi-ai" is no longer configurable' }, false) })
+  session.connected(boxA)
+  session.providerRegistration({ phase: 'started', ...matching, operationId: second })
+  session.connected({ ...pairedBox('B', 12346), pairingId: randomUUID() })
+  session.providerRegistration({ phase: 'finished', operationId: second,
+    ...providerRegistrationFailure({ code: 'secret-token', message: 'secret-payload' }, true) })
+  session.providerRegistration({ phase: 'finished', operationId: second, code: 'settings/rejected', reason: 'SETTINGS_REJECTED' })
+  const unrelated = randomUUID()
+  session.providerRegistration({ phase: 'started', ...matching, operationId: unrelated })
+  session.providerRegistration({ phase: 'finished', operationId: unrelated, code: 'settings/rejected', reason: 'SETTINGS_REJECTED' })
+  session.current().record('desktop.update.failed', 'error')
+  await until(() => events.some(event => event.serialNumber === 'BOX-B' && event.eventName === 'desktop.update.failed'))
+  session.connected(boxA)
+  session.current().record('desktop.update.failed', 'error')
+  const failures = () => events.filter(event => event.eventName === 'desktop.model.registration_failed')
+  await until(() => failures().length >= 2)
+  assert.deepEqual(failures().map(({ operationId, pairingId: id, severity, attributes }) =>
+    [operationId, id, severity, attributes]), [
+    [first, pairingId, 'warning', { operation: 'register-provider', outcome: 'failed', code: 'settings/rejected', reason: 'PROVIDER_NOT_CONFIGURABLE' }],
+    [second, pairingId, 'warning', { operation: 'register-provider', outcome: 'failed', code: 'UNKNOWN', reason: 'SETTINGS_CALL_FAILED' }],
+  ])
+  assert.ok(failures().every(event => event.serialNumber === 'BOX-A'))
+  assert.doesNotMatch(JSON.stringify(events), /secret-token|secret-payload/)
 })
 
 test('offline diagnostics preserve a connection, its drop, and a normal desktop shutdown', async t => {

@@ -79,6 +79,7 @@ export function startDesktopDiagnostics(otaRelease?: string) {
   return {
     pipe,
     connection: (value: unknown) => session.connected(value),
+    providerRegistration: (value: unknown) => session.providerRegistration(value),
     companion: (value: unknown) => {
       const pairing = session.pairing()
       if (typeof value === 'object' && value && 'operation' in value && value.operation === 'companion-exit'

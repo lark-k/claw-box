@@ -10,17 +10,23 @@ import type { BoxSettings } from '../box-settings.ts'
 import { validBoxHost } from '../box-settings.ts'
 import { en, zh, type BoxKey } from './box-locales.ts'
 import { boxAutomaticRoute, orderedBoxModels } from './box-routing-policy.ts'
+import { providerRegistrationFailure } from './quantum-provider-registration.ts'
 import { QuantumBoxMenu, QuantumBoxSection, QuantumUpdateRequired, type BoxInjected } from './QuantumBox.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap { 'settings.box': BoxKey }
 }
 
-type NativeBridge = { call: (value: unknown) => Promise<unknown>; ota?: true }
+type NativeBridge = {
+  call: (value: unknown) => Promise<unknown>
+  providerRegistration?: (report: unknown) => Promise<unknown>
+  ota?: true
+}
 type BoxConnection = {
   connected: true
   localPort: number
   token: string
+  pairingId?: string
   contextWindow?: number
   connectionMode?: string
 }
@@ -115,7 +121,8 @@ export function applyQuantumBox(ctx: Context): void {
     const live = await bridge.call({ op: 'status' })
     return isConnected(live) && 'localPort' in live && live.localPort === connection.localPort
   }
-  const configureModels = async (bridge: NativeBridge, connection: BoxConnection, verifyInference: boolean) => {
+  const applyModels = async (bridge: NativeBridge, connection: BoxConnection, verifyInference: boolean,
+    onRegistrationFailure: (error: unknown, callFailed: boolean) => void) => {
     lastRefresh = Date.now()
     const update = bridge.ota === true ? await bridge.call({ op: 'update-state' }).catch(() => undefined) : undefined
     const mismatch = typeof update === 'object' && update !== null && 'mismatch' in update && update.mismatch === true
@@ -154,7 +161,7 @@ export function applyQuantumBox(ctx: Context): void {
       if (!credential.ok) throw new Error(t('saveModelCredentialFailed'))
     }
     if (signature !== lastModels) {
-      const provider = await ctx.remote.settings.mutate('llm-pi-ai', [{ op: 'set', path: ['providers', boxProvider], value: {
+      const provider = await Promise.resolve().then(() => ctx.remote.settings.mutate('llm-pi-ai', [{ op: 'set', path: ['providers', boxProvider], value: {
         displayName: 'Quantum Box', apiKeyEnv: 'QUANTUM_BOX_DEVICE_API_KEY', api: 'openai-completions',
         baseURL: `http://127.0.0.1:${connection.localPort}${typeof update === 'object' && update !== null
           && 'enabled' in update && update.enabled === true && 'desktop' in update && typeof update.desktop === 'string'
@@ -162,8 +169,14 @@ export function applyQuantumBox(ctx: Context): void {
         compat: { supportsDeveloperRole: false, maxTokensField: 'max_tokens', thinkingFormat: 'chat-template', chatTemplateKwargs: { enable_thinking: { $var: 'thinking.enabled' } } },
         ...(routed ? { retryPolicy: { mode: 'normal', maxRetries: 0 } } : {}),
         models: configuredIds.map(id => ({ id, input: ['text', 'image'], reasoningEfforts: { off: null, medium: 'medium' }, ...(connection.contextWindow ? { contextWindow: connection.contextWindow } : {}) })),
-      } }], undefined)
-      if (!provider.ok) throw new Error(t('configureModelFailed'))
+      } }], undefined)).catch((error: unknown) => {
+        onRegistrationFailure(error, true)
+        throw error
+      })
+      if (!provider.ok) {
+        onRegistrationFailure(provider.error, false)
+        throw new Error(t('configureModelFailed'))
+      }
       lastModels = signature
     }
     const catalog = await waitForHostModel(preferred)
@@ -188,6 +201,30 @@ export function applyQuantumBox(ctx: Context): void {
     if (verifyInference && !await liveTunnel(bridge, connection)) throw new Error(t('connectionLost'))
     return true
   }
+
+  const configureModels = async (bridge: NativeBridge, connection: BoxConnection, verifyInference: boolean) => {
+    // Bind the box before catalog or credential requests can outlive its tunnel.
+    let operationId: string | undefined
+    try {
+      if (bridge.providerRegistration) {
+        operationId = globalThis.crypto.randomUUID()
+        await bridge.providerRegistration({ phase: 'started', operationId,
+          pairingId: connection.pairingId, port: connection.localPort })
+      }
+    } catch { operationId = undefined }
+
+    let failure: ReturnType<typeof providerRegistrationFailure> | undefined
+    try {
+      return await applyModels(bridge, connection, verifyInference, (error, callFailed) => {
+        failure = providerRegistrationFailure(error, callFailed)
+      })
+    } finally {
+      if (operationId) void Promise.resolve().then(() => bridge.providerRegistration?.({
+        phase: 'finished', operationId, ...failure,
+      })).catch(() => undefined)
+    }
+  }
+
   const connect = async (bridge: NativeBridge, request: Record<string, unknown>) => {
     const value = await bridge.call(request)
     if (!isConnected(value)) {
